@@ -2,7 +2,7 @@
 
 A web app for running in-person TK/K (pre-kindergarten and kindergarten) mock-interview assessments at Think Academy Silicon Valley. Teachers score children live on iPads, the app checks that every record is complete, and it produces bilingual (English/Chinese) parent reports as PDFs.
 
-**Stack:** FastAPI · SQLAlchemy · SQLite · Jinja2 · vanilla JS · Playwright (server-side PDF) · OpenAI / Anthropic API (AI-drafted comments) · Microsoft Graph (report emails)
+**Stack:** FastAPI · SQLAlchemy · PostgreSQL (SQLite for local development) · Jinja2 · vanilla JS · Playwright (server-side PDF) · OpenAI / Anthropic API (AI-drafted comments) · Microsoft Graph (report emails)
 
 It is in use at Think Academy and was tested for concurrent use by multiple teachers scoring the same session.
 
@@ -53,13 +53,15 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8008
 
 Open http://localhost:8008. iPads on the same Wi-Fi can open `http://<computer-ip>:8008`.
 
-The database is a local SQLite file at `data/app.db`. Set `MI_DATABASE_URL` to use another database; PostgreSQL is also supported (`postgresql+psycopg://...`).
+Production runs on PostgreSQL, set with `MI_DATABASE_URL=postgresql+psycopg://...`. Without that variable the app uses a local SQLite file at `data/app.db`, which is convenient for development. New columns are added to existing tables automatically at startup (`app/schema.py`).
 
 On first start the app creates an admin account. Change its password right away under **Admin → Teachers**.
 
 AI comments need an API key in `data/openai_key.txt` or `data/anthropic_key.txt`. These files are git-ignored.
 
-`sample_students.csv` shows the import format. Server setup is described in [DEPLOY.md](DEPLOY.md).
+`sample_students.csv` shows the import format.
+
+In production the app runs on Linux under systemd behind nginx, with two worker processes kept in sync through PostgreSQL LISTEN/NOTIFY, and a daily `pg_dump` backup.
 
 ---
 
