@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "_macros.html" import qpanel, qcard, wbnav %}
 {% block title %}{{ st.name }} · {{ s.label }}{% endblock %}
-{% block bodyattrs %}data-teacher="{{ teacher.id }}" data-student="{{ st.id }}" data-page="student" data-live-session="{{ s.id }}"{% endblock %}
+{% block bodyattrs %}data-teacher="{{ teacher.id }}" data-student="{{ st.id }}" data-page="student" data-live-session="{{ s.id }}"{% if leave_lock %} data-leave-lock="1"{% endif %}{% endblock %}
 {% block scripts %}<script src="{{ asset_url('drag.js') }}"></script>{% endblock %}
 {% block content %}
 <div class="student-sticky">
@@ -74,17 +74,20 @@
             {% for stage in stages %}<option value="{{ stage }}" {{ 'selected' if stage == 'Station' }}>{{ t('stage.' ~ stage) }}</option>{% endfor %}
           </select>
         </label>
-        {# every distraction is "came back" (1 point) or "did not come back" (2 points). One tap = one distraction,
-           saved at once; the numbers show what is recorded for this part, and the small minus takes one back. #}
+        {# every distraction is "came back" (1 point, yellow) or "did not come back" (2 points, red): both take points off.
+           Plus on the right adds one, minus on the left takes one back; every tap is saved at once. #}
         <div class="dz-taps">
-          <div class="dz-tap dz-yes">
-            <button type="button" class="dz-add" data-for="yes"><span class="dz-add-plus">+1</span>{{ t('dz.yes_row') }}<span class="dz-pts">{{ t('dz.yes_pts') }}</span></button>
-            <div class="dz-count"><b data-count="yes">0</b><button type="button" class="dz-undo" data-for="yes" aria-label="-1" title="{{ t('dz.undo') }}">&minus;</button></div>
+          {% for k in ['yes', 'no'] %}
+          <div class="dz-tap dz-{{ k }}">
+            <button type="button" class="dz-undo" data-for="{{ k }}" aria-label="-1" title="{{ t('dz.undo') }}">&minus;</button>
+            <div class="dz-mid">
+              <span class="dz-name">{{ t('dz.' ~ k ~ '_row') }}</span>
+              <span class="dz-pts">{{ t('dz.' ~ k ~ '_pts') }}</span>
+              <b data-count="{{ k }}">0</b>
+            </div>
+            <button type="button" class="dz-add" data-for="{{ k }}" aria-label="+1" title="{{ t('dz.plus') }}">+</button>
           </div>
-          <div class="dz-tap dz-no">
-            <button type="button" class="dz-add" data-for="no"><span class="dz-add-plus">+1</span>{{ t('dz.no_row') }}<span class="dz-pts">{{ t('dz.no_pts') }}</span></button>
-            <div class="dz-count"><b data-count="no">0</b><button type="button" class="dz-undo" data-for="no" aria-label="-1" title="{{ t('dz.undo') }}">&minus;</button></div>
-          </div>
+          {% endfor %}
         </div>
         <div class="dz-part" id="dz-part" data-tpl="{{ t('dz.part_total') }}"></div>
         <label class="dz-field dz-note">{{ t('dz.note') }}
@@ -118,6 +121,26 @@
       </ul>
     </aside>
 </div>
+{% if leave_lock %}
+{# shown when the teacher tries to leave before every task has a score and every task below full marks has a comment #}
+<div class="leave-modal" id="leave-modal" hidden
+     data-score="{{ t('leave.need_score') }}" data-note="{{ t('leave.need_note') }}"
+     data-bad="{{ t('leave.bad_code') }}" data-unset="{{ t('leave.code_unset') }}" data-failed="{{ t('js.save_failed') }}">
+  <div class="leave-box" role="dialog" aria-modal="true" aria-labelledby="leave-title">
+    <h2 id="leave-title">{{ t('leave.title').format(name=st.name) }}</h2>
+    <p class="muted">{{ t('leave.lead') }}</p>
+    <ul class="leave-list" id="leave-list"></ul>
+    <button type="button" class="btn leave-back">{{ t('leave.back') }}</button>
+    <form class="leave-code" id="leave-code-form" autocomplete="off">
+      <label>{{ t('leave.code_label') }}
+        <input type="password" name="code" inputmode="numeric" autocomplete="off">
+      </label>
+      <button type="submit" class="btn btn-ghost">{{ t('leave.code_btn') }}</button>
+      <span class="leave-err" id="leave-err"></span>
+    </form>
+  </div>
+</div>
+{% endif %}
 <div class="card" id="history">
   <div class="card-head"><span class="sec-num">LOG</span> {{ t('hist.student_head') }}</div>
   {% set entries = history %}{% set show_child = False %}

@@ -200,8 +200,10 @@
     <span class="ctrl-label">{{ t('macro.correct') }}</span>
     <div class="stepper">
       <button type="button" class="tminus">&minus;</button>
-      <span class="trial-val" data-val="{{ r.trial if r and r.trial is not none else '' }}"
-            data-max="{{ q.trial_max }}"{% if counted %} data-hi="{{ cuts[0] }}" data-mid="{{ cuts[1] }}"{% endif %}>{{ r.trial if r and r.trial is not none else '–' }}</span>
+      {# nothing recorded yet shows a grey 0: the count starts from 0 right. An older record with a score but no count keeps "–". #}
+      {% set legacy = counted and r and r.trial is none and r.academic is not none and r.status == 'scored' %}
+      <span class="trial-val" data-val="{{ r.trial if r and r.trial is not none else '' }}"{% if legacy %} data-legacy="1"{% endif %}
+            data-max="{{ q.trial_max }}"{% if counted %} data-hi="{{ cuts[0] }}" data-mid="{{ cuts[1] }}"{% endif %}>{{ r.trial if r and r.trial is not none else ('–' if legacy else '0') }}</span>
       <button type="button" class="tplus">+</button>
       <span class="trial-max">/ {{ q.trial_max }}</span>
       {% if counted %}

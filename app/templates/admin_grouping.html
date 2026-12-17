@@ -50,7 +50,7 @@
   {% for g in groups %}
   <div class="gb-col" data-group="{{ g.id }}">
     <div class="gb-col-head">
-      <span class="gb-col-name">{{ g.name }} <span class="gb-grade" data-mixed="{{ t('gb.mixed_tag') }}"></span></span>
+      <span class="gb-col-name"><span class="grp-name" data-group="{{ g.id }}" data-name="{{ g.name }}" role="button" tabindex="0" title="{{ t('grp.rename') }}">{{ g.name }}</span> <span class="gb-grade" data-mixed="{{ t('gb.mixed_tag') }}"></span></span>
       <span class="gb-count">{{ g.students | length }}</span>
     </div>
     <select class="group-teacher gb-teacher" data-group="{{ g.id }}">

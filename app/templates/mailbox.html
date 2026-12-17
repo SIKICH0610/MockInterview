@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}{{ t('mailbox.title') }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    {% if is_admin %}<div class="kicker"><a href="/admin/sessions">{{ t('nav.admin') | upper }}</a></div>{% endif %}
+    <h1>{{ t('mailbox.title') }}</h1>
+  </div>
+</div>
+<p class="stage-hint">{{ t('mailbox.hint') }}</p>
+{% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+
+{% if not configured %}
+<div class="flash flash-err">{{ t('mailbox.not_setup') }}</div>
+{% else %}
+
+<div class="card" id="mb-connect"
+     data-msgs='{{ {"waiting": t("mailbox.waiting"), "expired": t("mailbox.expired"),
+                   "declined": t("mailbox.declined"), "done": t("mailbox.done")} | tojson | forceescape }}'>
+  <div class="mb-go">
+    {% if redirect_uri %}
+    <div class="mb-main">
+      <a class="btn" id="mb-go" href="/mailbox/go">{{ t('mailbox.connect') }}</a>
+      <div class="muted small">{{ t('mailbox.connect_hint') }}</div>
+    </div>
+    {% else %}
+    <button type="button" class="btn" id="mb-start">{{ t('mailbox.connect') }}</button>
+    {% endif %}
+    <div class="mb-more">
+      <details class="mb-shared">
+        <summary>{{ t('mailbox.shared_toggle') }}</summary>
+        <label class="mail-field">{{ t('mailbox.sender') }}
+          <input type="text" id="mb-sender" value="" placeholder="info@example.com">
+          <span class="muted small">{{ t('mailbox.sender_hint') }}</span>
+        </label>
+      </details>
+      {% if redirect_uri %}
+      <details class="mb-shared">
+        <summary>{{ t('mailbox.code_toggle') }}</summary>
+        <button type="button" class="btn btn-ghost btn-sm" id="mb-start">{{ t('mailbox.code_btn') }}</button>
+      </details>
+      {% endif %}
+    </div>
+  </div>
+  {% if is_admin and redirect_uri %}<div class="muted small mb-azure">{{ t('mailbox.azure_note') }} <code>{{ redirect_uri }}</code></div>{% endif %}
+  <div id="mb-code" class="mb-code" hidden>
+    <div>{{ t('mailbox.step_open') }} <a id="mb-link" href="https://microsoft.com/devicelogin" target="_blank" rel="noopener">microsoft.com/devicelogin</a></div>
+    <div>{{ t('mailbox.step_code') }}</div>
+    <div class="mb-codebox"><span id="mb-user-code"></span>
+      <button type="button" class="btn btn-ghost btn-sm" id="mb-copy">{{ t('mailbox.copy') }}</button></div>
+    <div>{{ t('mailbox.step_accept') }}</div>
+    <div id="mb-progress" class="muted small"></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">{{ t('mailbox.saved') }} <span class="muted">({{ accounts | length }})</span></div>
+  {% if not accounts %}<p class="muted">{{ t('mailbox.none') }}</p>{% endif %}
+  {% for a in accounts %}
+  <div class="mb-row">
+    <div class="mb-who">
+      <div class="mb-addr">{{ a.addr }}{% if a.mine %} <span class="mb-mine">{{ t('mailbox.mine') }}</span>{% endif %}</div>
+      <div class="small {{ 'mail-ok' if a.connected else 'mail-warn' }}">{{ t('mailbox.ok') if a.connected else t('mailbox.expired_tag') }}</div>
+      <div class="muted small">
+        {% if a.sender %}{{ t('mailbox.as_shared').format(acct=a.account) }} · {% endif %}
+        {{ t('mailbox.connected_meta').format(by=a.owner or '—', when=a.connected_at.strftime('%Y-%m-%d %H:%M') if a.connected_at else '—') }}
+      </div>
+      {% if a.last_error %}<div class="mail-warn small">{{ t('mailbox.last_error') }}: {{ a.last_error[:300] }}</div>{% endif %}
+    </div>
+    <div class="mb-actions">
+      {% if a.connected %}
+      <form method="post" action="/mailbox/{{ a.id }}/test" class="mail-checks">
+        <input type="text" name="to" required placeholder="{{ t('mailbox.test_to') }}" aria-label="{{ t('mailbox.test_to') }}">
+        <button class="btn btn-ghost btn-sm" type="submit">{{ t('mailbox.test_btn') }}</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/mailbox/{{ a.id }}/disconnect" onsubmit="return confirm('{{ t('mailbox.confirm_disconnect') }}')">
+        <button class="btn btn-danger btn-sm" type="submit">{{ t('mailbox.disconnect') }}</button>
+      </form>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+
+<script>
+(function () {
+  const box = document.getElementById("mb-connect");
+  const M = JSON.parse(box.dataset.msgs);
+  const $ = (id) => document.getElementById(id);
+  let timer = null, interval = 5000;
+
+  async function post(url, body) {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    try { return await r.json(); } catch (e) { return { ok: false, error: "HTTP " + r.status }; }
+  }
+  function copy(text) {
+    try { navigator.clipboard.writeText(text).catch(() => {}); } catch (e) { /* plain http: no clipboard */ }
+    try {  // works on plain http too
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+    } catch (e) { /* ignore */ }
+  }
+  async function poll() {
+    const j = await post("/mailbox/poll");
+    if (j.state === "ok") {
+      $("mb-progress").textContent = M.done.replace("{addr}", j.addr || "");
+      setTimeout(() => { location.href = "/mailbox"; }, 900); return;
+    }
+    if (j.state === "pending" || j.state === "slow_down") {
+      if (j.state === "slow_down") interval += 5000;
+      timer = setTimeout(poll, interval); return;
+    }
+    $("mb-start").disabled = false;
+    $("mb-progress").textContent = j.state === "expired" ? M.expired
+      : j.state === "declined" ? M.declined + (j.error ? ": " + j.error : "")
+      : (j.error || j.state);
+  }
+  $("mb-start").addEventListener("click", async () => {
+    clearTimeout(timer);
+    $("mb-start").disabled = true;
+    // opened inside the click so the browser allows the new tab; pointed at Microsoft once the code is here
+    const tab = window.open("about:blank", "_blank");
+    const j = await post("/mailbox/start", { sender: $("mb-sender").value.trim() });
+    if (!j.ok) { if (tab) tab.close(); $("mb-start").disabled = false; alert(j.error || "error"); return; }
+    $("mb-user-code").textContent = j.user_code;
+    $("mb-link").href = j.verification_uri;
+    $("mb-link").textContent = j.verification_uri.replace(/^https?:\/\//, "");
+    $("mb-code").hidden = false;
+    $("mb-progress").textContent = M.waiting;
+    copy(j.user_code);
+    if (tab) { try { tab.opener = null; } catch (e) { /* ignore */ } tab.location.href = j.verification_uri; }
+    interval = (j.interval || 5) * 1000;
+    timer = setTimeout(poll, interval);
+  });
+  $("mb-copy").addEventListener("click", () => copy($("mb-user-code").textContent));
+  if ($("mb-go")) $("mb-go").addEventListener("click", () => {
+    const v = $("mb-sender").value.trim();
+    $("mb-go").href = "/mailbox/go" + (v ? "?sender=" + encodeURIComponent(v) : "");
+  });
+})();
+</script>
+{% endif %}
+{% endblock %}

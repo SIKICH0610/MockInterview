@@ -1,7 +1,7 @@
-"""Daily refresh of the sender-mailbox sign-in (deploy/mockinterview-mailrefresh.*).
+"""Daily refresh of every sender-mailbox sign-in (deploy/mockinterview-mailrefresh.*).
 
 Microsoft keeps a sign-in alive as long as it is used; this uses it once a day so
-it does not lapse between assessment sessions. Exit 1 when an admin must reconnect.
+none lapses between assessment sessions. Exit 1 when a mailbox must be reconnected.
 
     python scripts/refresh_mail_token.py
 """
@@ -20,7 +20,7 @@ db = SessionLocal()
 try:
     print("mailbox:", mailer.keep_alive(db))
 except mailer.NeedsReconnect as e:
-    print("mailbox: an admin must reconnect (Admin -> 发件邮箱):", e)
+    print("mailbox: must be reconnected on the 发件邮箱 page:", e)
     sys.exit(1)
 except mailer.MailError as e:
     print("mailbox: refresh failed, will retry tomorrow:", e)

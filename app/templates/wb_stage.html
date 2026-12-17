@@ -3,7 +3,7 @@
 
 {% macro dimblock(st, dims, vals) %}
 <div class="dim-rows">
-  {% for d in dims %}
+  {% for d in dims if not d.retired %}
   <div class="dim-row">
     <div class="dim-label">{{ d.label_zh if cur_lang() == 'zh' and d.label_zh else d.label }}</div>
     <div class="dim-opts">
@@ -27,11 +27,30 @@
   {{ wbnav(s, 'stages') }}
 </div>
 
+{# distraction during this team part: same two counters as on the child's own page, saved at once, counted under Classroom Skills #}
+{% macro dzline(st) %}
+<div class="dzl" data-student="{{ st.id }}" data-stage="{{ stage }}">
+  <span class="dzl-label">{{ t('dzl.label') }}</span>
+  {% for k in ['yes', 'no'] %}
+  {% set n = dz_counts.get((st.id, k), 0) %}
+  <div class="dz-tap dz-{{ k }}">
+    <button type="button" class="dz-undo dzl-btn" data-for="{{ k }}" data-d="-1" aria-label="-1" title="{{ t('dz.undo') }}"{% if not n %} disabled{% endif %}>&minus;</button>
+    <div class="dz-mid">
+      <span class="dz-name">{{ t('dz.' ~ k ~ '_row') }}</span>
+      <span class="dz-pts">{{ t('dz.' ~ k ~ '_pts') }}</span>
+      <b data-count="{{ k }}">{{ n }}</b>
+    </div>
+    <button type="button" class="dz-add dzl-btn" data-for="{{ k }}" data-d="1" aria-label="+1" title="{{ t('dz.plus') }}">+</button>
+  </div>
+  {% endfor %}
+</div>
+{% endmacro %}
+
 {% macro gchip(g) %}
   <a class="chip {{ 'on' if group and group.id == g.id }}"
      href="/wb/stage?session_id={{ s.id }}&group_id={{ g.id }}&stage={{ stage | urlencode }}">
     {{ g.name }}{% if g.teacher_id %} · {{ teacher_names.get(g.teacher_id, '') }}{% endif %}
-    <span class="chip-count">{{ g.students | length }}</span>
+    <span class="chip-count">{{ g.students | rejectattr('absent') | list | length }}</span>
   </a>
 {% endmacro %}
 {# data-struct: what must match for the page to stay as it is; when the groups change, the page reloads (app.js) #}
@@ -110,6 +129,7 @@
       <button type="button" class="sep-pill sp-mid {{ 'on' if o and o.response == 'brief' }}" data-resp="brief">{{ t('sep.brief') }} <span class="opt-score">(1)</span></button>
       <button type="button" class="sep-pill sp-low {{ 'on' if o and o.response == 'support' }}" data-resp="support">{{ t('sep.support') }} <span class="opt-score">(0)</span></button>
     </div>
+    {{ dzline(st) }}
     <textarea class="sep-note" placeholder="{{ t('sep.note.placeholder') }}">{{ o.note if o else '' }}</textarea>
     <div class="qcard-foot">
       {% if o and o.teacher_id %}<span class="by">{{ t('macro.by') }} {{ teacher_names.get(o.teacher_id, '') }}</span>{% endif %}
@@ -148,6 +168,7 @@
       <button type="button" class="hist-btn" data-student="{{ st.id }}" data-kind="stage" data-ref-prefix="{{ stage }}" title="{{ t('hist.btn') }}" aria-label="{{ t('hist.btn') }}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v4h4"/><path d="M12 7v5l3 2"/></svg></button>
     </div>
     {{ dimblock(st, stage_dims, dimvals) }}
+    {{ dzline(st) }}
     <textarea class="sep-note" placeholder="{{ t('obs.note.follow') if stage_kind == 'prompts' else t('obs.note.placeholder') }}">{{ o.note if o else '' }}</textarea>
     <div class="qcard-foot">
       {% if o and o.teacher_id %}<span class="by">{{ t('macro.by') }} {{ teacher_names.get(o.teacher_id, '') }}</span>{% endif %}

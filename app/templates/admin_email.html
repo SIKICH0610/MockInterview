@@ -11,7 +11,7 @@
   </div>
 </div>
 <p class="stage-hint">{{ t('email.hint') }}</p>
-{% if not configured %}<div class="flash flash-err">{{ t('email.not_configured') }} <a href="/admin/mailbox">{{ t('mailbox.title') }} →</a></div>{% endif %}
+{% if not configured %}<div class="flash flash-err">{{ t('email.not_configured') }} <a href="/mailbox">{{ t('mailbox.title') }} →</a></div>{% endif %}
 
 <div class="card" id="email-form"
      data-session="{{ s.id }}" data-configured="{{ 1 if configured else 0 }}"
@@ -19,11 +19,18 @@
         "confirm": t("email.confirm"), "sending": t("email.sending"), "done": t("email.done"),
         "test_done": t("email.test_done"), "err_none": t("email.err_none"),
         "err_test_to": t("email.err_test_to"), "err_lang": t("email.err_lang"),
-        "err_text": t("email.err_text"), "err_config": t("email.err_config"),
-        "sent": t("email.sent"), "failed": t("email.failed")
+        "err_text": t("email.err_text"), "no_answer": t("email.no_answer"), "err_config": t("email.err_config"),
+        "sent": t("email.sent"), "failed": t("email.failed"),
+        "fu_filled": t("email.fu_filled"), "fu_none": t("email.fu_none")
      } | tojson | forceescape }}'>
   <div class="mail-grid">
-    {% if from_addr %}<div class="mail-row"><span class="mail-label">{{ t('email.from') }}</span><span>{{ from_addr }}</span></div>{% endif %}
+    {% if boxes %}<label class="mail-row mail-row-top"><span class="mail-label">{{ t('email.from') }}</span>
+      <span class="mail-field">
+        <select id="mail-from">
+          {% for b in boxes %}<option value="{{ b.id }}" {{ 'selected' if b.id == my_box }}>{{ b.addr }}{% if b.owner %} · {{ b.owner }}{% endif %}</option>{% endfor %}
+        </select>
+        <span class="muted small">{{ t('email.from_pick') }} · <a href="/mailbox">{{ t('email.from_more') }}</a></span>
+      </span></label>{% endif %}
     <label class="mail-row"><span class="mail-label">{{ t('email.subject') }}</span>
       <input type="text" id="mail-subject" value="{{ t('email.default_subject') }}"></label>
     <label class="mail-row mail-row-top"><span class="mail-label">{{ t('email.body') }}</span>
@@ -38,6 +45,16 @@
       </span></div>
     <label class="mail-row"><span class="mail-label">{{ t('email.bcc') }}</span>
       <input type="text" id="mail-bcc" value="{{ default_bcc }}" placeholder="teacher@example.com"></label>
+    <div class="mail-row mail-row-top"><span class="mail-label">{{ t('email.fu_label') }}</span>
+      <span class="mail-field">
+        <span class="mail-checks">
+          <input type="text" id="mail-fu-all" placeholder="{{ t('email.fu_ph') }}">
+          <button type="button" class="btn btn-ghost" id="mail-fu-empty">{{ t('email.fu_fill_empty') }}</button>
+          <button type="button" class="btn btn-ghost" id="mail-fu-picked">{{ t('email.fu_fill_picked') }}</button>
+          <span id="mail-fu-msg" class="muted small"></span>
+        </span>
+        <span class="muted small">{{ t('email.fu_hint') }}</span>
+      </span></div>
     <div class="mail-row"><span class="mail-label">{{ t('email.test_to') }}</span>
       <span class="mail-checks">
         <input type="text" id="mail-test-to" placeholder="you@example.com">
@@ -56,7 +73,7 @@
   </div>
   <table class="table mail-table">
     <tr>
-      <th></th><th>{{ t('label.name') }}</th><th>{{ t('th.parent_email') }}</th>
+      <th></th><th>{{ t('label.name') }}</th><th>{{ t('th.parent_email') }}</th><th>{{ t('email.th_followup') }}</th>
       <th>{{ t('email.th_pdf') }}</th><th>{{ t('email.th_status') }}</th>
     </tr>
     {% for st in students %}
@@ -74,6 +91,11 @@
         <div class="small {{ 'muted' if st.id in reviewed else 'mail-warn' }}">{{ t('email.reviewed') if st.id in reviewed else t('email.not_reviewed') }}</div>
       </td>
       <td class="small">{% if em %}{{ em | join(', ') }}{% else %}<span class="mail-warn">{{ t('email.no_email') }}</span>{% endif %}</td>
+      <td class="small">
+        {% if long_term[st.id] %}<span class="muted">{{ t('email.fu_long') }}</span>
+        {% else %}<input type="text" class="mail-fu" value="{{ st.followup_email or '' }}" data-saved="{{ st.followup_email or '' }}" placeholder="{{ t('email.fu_ph') }}">
+        <div class="muted">{{ st.course or '' }}</div>{% endif %}
+      </td>
       <td class="small">
         {% if p.en %}<a href="/report/pdf/{{ p.en.id }}" target="_blank">EN</a> <span class="muted">{{ p.en.created_at.strftime('%m-%d %H:%M') }}</span><br>{% endif %}
         {% if p.zh %}<a href="/report/pdf/{{ p.zh.id }}" target="_blank">中文</a> <span class="muted">{{ p.zh.created_at.strftime('%m-%d %H:%M') }}</span>{% endif %}
@@ -148,6 +170,55 @@
     updateCount();
   });
 
+  // Follow-up teacher of a child with no long-term class: saved as typed, added to that child's BCC when sending.
+  async function saveFollowup(ids, email, onlyEmpty) {
+    try {
+      const res = await fetch(`/admin/sessions/${sid}/email/followup`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ student_ids: ids, email, only_empty: !!onlyEmpty }),
+      });
+      return await res.json();
+    } catch (e) { return { ok: false, error: M.no_answer.replace("{code}", "network") }; }
+  }
+  function flash(inp, ok) {
+    inp.style.outline = ok ? "2px solid #2e7d32" : "2px solid #b3261e";
+    setTimeout(() => (inp.style.outline = ""), 900);
+  }
+  async function saveRow(inp) {
+    if (inp.value.trim() === inp.dataset.saved) return true;
+    const r = inp.closest(".mail-student");
+    const j = await saveFollowup([parseInt(r.dataset.student, 10)], inp.value);
+    if (j.ok) { inp.value = j.email; inp.dataset.saved = j.email; inp.title = ""; }
+    else inp.title = j.error || "";
+    flash(inp, j.ok);
+    return !!j.ok;
+  }
+  document.querySelectorAll(".mail-fu").forEach((inp) => {
+    inp.addEventListener("change", () => saveRow(inp));
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); inp.blur(); } });
+  });
+  // anything typed but not saved yet (or refused as not an email) is settled before sending
+  async function followupsSaved() {
+    for (const inp of document.querySelectorAll(".mail-fu")) {
+      if (inp.value.trim() !== inp.dataset.saved && !(await saveRow(inp))) { inp.focus(); alert(inp.title || M.failed); return false; }
+    }
+    return true;
+  }
+  async function fillFollowup(list, onlyEmpty) {
+    const email = $("mail-fu-all").value.trim();
+    const ids = list.filter((r) => r.querySelector(".mail-fu")).map((r) => parseInt(r.dataset.student, 10));
+    if (!email || !ids.length) { $("mail-fu-msg").textContent = M.fu_none; return; }
+    const j = await saveFollowup(ids, email, onlyEmpty);
+    if (!j.ok) { $("mail-fu-msg").textContent = j.error || M.failed; return; }
+    j.ids.forEach((id) => {
+      const inp = document.querySelector(`.mail-student[data-student="${id}"] .mail-fu`);
+      if (inp) { inp.value = j.email; inp.dataset.saved = j.email; flash(inp, true); }
+    });
+    $("mail-fu-msg").textContent = j.ids.length ? fmt(M.fu_filled, { n: j.ids.length }) : M.fu_none;
+  }
+  $("mail-fu-empty").addEventListener("click", () => fillFollowup(rows().filter((r) => { const i = r.querySelector(".mail-fu"); return i && !i.value.trim(); }), true));
+  $("mail-fu-picked").addEventListener("click", () => fillFollowup(picked(), false));
+
   function check() {
     if (!$("mail-subject").value.trim() || !$("mail-body").value.trim()) { alert(M.err_text); return false; }
     if (!langs().length) { alert(M.err_lang); return false; }
@@ -161,10 +232,11 @@
         student_id: parseInt(r.dataset.student, 10),
         subject: $("mail-subject").value, body: $("mail-body").value,
         langs: langs(), bcc: $("mail-bcc").value, test_to: testTo || "",
+        from_id: $("mail-from") ? $("mail-from").value : "",
       }),
     });
     let j = {};
-    try { j = await res.json(); } catch (e) { j = { ok: false, error: "HTTP " + res.status }; }
+    try { j = await res.json(); } catch (e) { j = { ok: false, error: M.no_answer.replace("{code}", res.status) }; }  // the site itself did not answer (restart, proxy)
     return j;
   }
   function showStatus(r, j) {
@@ -172,7 +244,7 @@
     cell.innerHTML = "";
     const s = document.createElement("span");
     s.className = j.ok ? "mail-ok" : "mail-warn";
-    s.textContent = j.ok ? `${M.sent} ${j.time} → ${j.to}` : `${M.failed}: ${j.error}`;
+    s.textContent = j.ok ? `${M.sent} ${j.time} → ${j.to}` + (j.bcc ? ` · BCC ${j.bcc}` : "") : `${M.failed}: ${j.error}`;
     cell.appendChild(s);
     if (j.ok) { r.dataset.sent = "1"; r.querySelector(".mail-pick").checked = false; }
   }
@@ -194,7 +266,11 @@
     const list = picked();
     if (!list.length) { alert(M.err_none); return; }
     if (!check()) return;
-    if (!confirm(fmt(M.confirm, { n: list.length }))) return;
+    if (!(await followupsSaved())) return;
+    const fromSel = $("mail-from");
+    const fromAddr = fromSel ? fromSel.options[fromSel.selectedIndex].text.split(" · ")[0] : "";
+    if (!confirm(fmt(M.confirm, { n: list.length, from: fromAddr }))) return;
+    if (fromSel) fromSel.disabled = true;
     $("mail-send").disabled = true;
     let ok = 0, fail = 0;
     for (let i = 0; i < list.length; i++) {
@@ -205,6 +281,7 @@
     }
     $("mail-progress").textContent = fmt(M.done, { ok, fail });
     $("mail-send").disabled = false;
+    if (fromSel) fromSel.disabled = false;
     updateCount();
   });
   updateCount();

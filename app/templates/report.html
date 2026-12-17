@@ -1,15 +1,31 @@
 {% extends "base.html" %}
 {% block title %}{{ st.name }} · Report{% endblock %}
-{% block bodyattrs %}data-teacher="{{ teacher.id }}" data-student="{{ st.id }}" data-page="report"{% if request.query_params.get('for') == 'pdf' %} data-for="pdf"{% endif %}{% endblock %}
+{% block bodyattrs %}data-teacher="{{ teacher.id }}" data-student="{{ st.id }}" data-page="report"{% if request.query_params.get('for') == 'pdf' %} data-for="pdf"{% endif %}{% if view == 'parent' %} data-view="parent"{% endif %}{% endblock %}
 
+{# the score and the average only: the report never shows a rank or a standing #}
 {% macro statbar(d, max_label, avg_cap) %}
-<div class="rp-statbar">
+<div class="rp-statbar rp-statbar-2">
   <div class="rp-stat"><div class="rp-stat-num">{{ d.mine }}</div><div class="rp-stat-cap">{{ R.cap_score }}{{ max_label }}</div></div>
   <div class="rp-stat"><div class="rp-stat-num">{{ d.avg if d.avg is not none else '—' }}</div><div class="rp-stat-cap">{{ avg_cap }}</div></div>
-  <div class="rp-stat"><div class="rp-stat-num">{{ d.rank if d.rank else '—' }}</div><div class="rp-stat-cap">{{ rank_cap }}</div></div>
-  <div class="rp-stat"><div class="rp-stat-num">{{ d.top if d.top else '—' }}</div><div class="rp-stat-cap">{{ R.cap_standing }}</div></div>
 </div>
 {% endmacro %}
+
+{# A note on the report. Teachers see their own words with the parent wording below (app/ainotes.py);
+   the parent view and the PDF show the parent wording only - nothing when there is none. #}
+{% macro note(text, key) %}{% if parent_mode %}{% set a = ai_notes.get(key) %}{% if a and a.status == 'ok' %}{{ a.zh if rlang == 'zh' else a.en }}{% endif %}{% else %}{{ text }}{{ ain(key) }}{% endif %}{% endmacro %}
+{% macro ain(key) %}{% set a = ai_notes.get(key) %}{% if a and not parent_mode %}
+<div class="ain no-print ain-{{ a.status }}" data-key="{{ key }}">
+  <span class="ain-tag">{{ t('ain.tag') }}</span>
+  {%- if a.status == 'ok' %}<span class="ain-text">{{ (a.zh if rlang == 'zh' else a.en) or t('ain.empty') }}</span>
+  {%- if a.edited %} <span class="ain-flag">{{ t('ain.edited') }}</span>{% endif %}{% if a.changed %} <span class="ain-flag ain-warn">{{ t('ain.changed') }}</span>{% endif %}
+  {%- elif a.status == 'unclear' %}<span class="ain-text ain-warn">{{ t('ain.unclear') }}</span>
+  {%- elif a.status == 'skip' %}<span class="ain-text muted">{{ t('ain.skip') }}</span>
+  {%- elif a.status == 'stale' %}<span class="ain-text muted">{{ t('ain.stale') }}</span>
+  {%- else %}<span class="ain-text muted">{{ t('ain.missing') }}</span>{% endif %}
+  <button type="button" class="ain-edit" title="{{ t('ain.edit') }}" aria-label="{{ t('ain.edit') }}">&#9998;</button>
+  <button type="button" class="ain-redo" title="{{ t('ain.redo') }}" aria-label="{{ t('ain.redo') }}">&#8635;</button>
+</div>
+{% endif %}{% endmacro %}
 
 {% macro means_cell(q, r) %}
 <td class="rp-means">{% set got = r.academic if r and r.status == 'scored' and r.academic is not none else none %}
@@ -67,9 +83,26 @@
    (date, title, URL); the white space moves into each report page instead. #}
 <style>@page { size: letter; margin: 0; }</style>
 {% endif %}
+{% if view == 'parent' %}
+{# Parent's view: only the finished report, as it is in the PDF. This slim bar is all that is left of the page's tools. #}
+<div class="pv-bar">
+  {% if ai_error %}<span class="pv-warn">{{ t('ain.pv_failed').format(code=ai_error) }}</span>{% endif %}
+  <span class="rt-seg pv-seg">
+    <a class="rl-chip" href="{{ view_urls.teacher }}">{{ t('report.view_teacher') }}</a><a class="rl-chip on" href="{{ view_urls.parent }}">{{ t('report.view_parent') }}</a>
+  </span>
+  <span class="rt-seg rlang-toggle">
+    <a class="rl-chip {{ 'on' if rlang == 'en' }}" href="{{ lang_urls['en'] }}">EN</a><a class="rl-chip {{ 'on' if rlang == 'zh' }}" href="{{ lang_urls['zh'] }}">中文</a>
+  </span>
+  {% if latest_pdf %}<a class="btn btn-ghost btn-sm" href="/report/pdf/{{ latest_pdf.id }}" target="_blank" rel="noopener">{{ t('report.open_pdf') }} · {{ latest_pdf.created_at.strftime('%m-%d %H:%M') }}</a>
+  {% else %}<span class="muted small">{{ t('report.no_pdf_lang') }}</span>{% endif %}
+</div>
+{% endif %}
 <div class="report-toolbar no-print">
   <div class="rt-left">
     <a class="btn btn-ghost" href="/wb/review?session_id={{ s.id }}">&larr; {{ t('btn.review') }}</a>
+    <span class="rt-seg pv-seg">
+      <a class="rl-chip on" href="{{ view_urls.teacher }}">{{ t('report.view_teacher') }}</a><a class="rl-chip" href="{{ view_urls.parent }}">{{ t('report.view_parent') }}</a>
+    </span>
     {% if review %}<span class="status-chip stc-reviewed">{{ t('st.reviewed') }} · {{ teacher_names.get(review.teacher_id, '') }}</span>
     {% else %}<span class="status-chip stc-in_progress">{{ t('st.in_progress') }}</span>{% endif %}
   </div>
@@ -100,6 +133,8 @@
   </div>
 </div>
 
+{# watermark: shown only on paper and in the PDF, repeated over every sheet #}
+<div class="rp-wm" aria-hidden="true"></div>
 <div class="report">
 
   <!-- ========== COVER ========== -->
@@ -117,7 +152,7 @@
         <div class="rp-cover-label">{{ R.student }}</div>
         <div class="rp-cover-name">{{ st.name }}</div>
         <table class="rp-cover-info">
-          <tr><td>{{ R.level }}</td><td><span class="lv-badge lv-{{ st.level }}">{{ st.level }}</span></td></tr>
+          <tr><td>{{ R.level.format(y=entry_year) }}</td><td><span class="lv-badge lv-{{ st.level }}">{{ st.level }}</span></td></tr>
           <tr><td>{{ R.session }}</td><td>{{ s.date }} · {{ s.label }}</td></tr>
           {% if st.external_id %}<tr><td>{{ R.student_id }}</td><td>{{ st.external_id }}</td></tr>{% endif %}
           {% if st.group %}<tr><td>{{ R.group }}</td><td>{{ st.group.name }}</td></tr>{% endif %}
@@ -164,40 +199,27 @@
       <div class="rp-card">
         <div class="rp-card-head">{{ R.card_math }}</div>
         <div class="rp-score">{{ math_total }}<span class="rp-score-max">/ {{ math_max }}</span></div>
-        <div class="rp-sub">{{ R.expr_label }} {{ expr_sum }} / {{ expr_max }} <span class="muted small">{{ R.expr_kept }}</span></div>
-        {% if dims.math.avg is not none %}<div class="rp-cohort">{{ cmp_label }} {{ dims.math.avg }} · {{ dims.math.rank }} · {{ dims.math.top }}</div>{% endif %}
-        <ul class="rp-notes">
-          <li>{{ R.indep_note.format(i=indep) }}{% if guided %}{{ R.guided_note.format(g=guided) }}{% endif %}</li>
-          {% if math_missing %}<li class="rp-warn">{{ R.not_recorded_pfx }}{{ math_missing | join(', ') }}</li>{% endif %}
-        </ul>
+        <div class="rp-sub">{{ R.expr_label }} {{ expr_sum }} / {{ expr_max }}</div>
+        {% if dims.math.avg is not none %}<div class="rp-cohort">{{ cmp_label }} {{ dims.math.avg }}</div>{% endif %}
+        {% if math_missing %}<ul class="rp-notes"><li class="rp-warn">{{ R.not_recorded_pfx }}{{ math_missing | join(', ') }}</li></ul>{% endif %}
       </div>
       <div class="rp-card">
         <div class="rp-card-head">{{ R.card_eng }}</div>
         <div class="rp-score">{{ eng_total }}<span class="rp-score-max">/ {{ eng_max }}</span></div>
-        {% if dims.eng.avg is not none %}<div class="rp-cohort">{{ cmp_label }} {{ dims.eng.avg }} · {{ dims.eng.rank }} · {{ dims.eng.top }}</div>{% endif %}
-        {% if eng_counts %}
-        <ul class="rp-notes"><li>{{ R.item_counts }}{{ eng_counts | join(' · ') }}</li></ul>
-        {% endif %}
+        {% if dims.eng.avg is not none %}<div class="rp-cohort">{{ cmp_label }} {{ dims.eng.avg }}</div>{% endif %}
       </div>
       <div class="rp-card">
         <div class="rp-card-head">{{ R.card_cs }}</div>
-        <div class="rp-score">{{ cs_score }}<span class="rp-score-max">/ 50</span></div>
-        {% if dims.cs.avg is not none %}<div class="rp-cohort">{{ cmp_label }} {{ dims.cs.avg }} · {{ dims.cs.rank }} · {{ dims.cs.top }}</div>{% endif %}
-        <ul class="rp-notes">
-          {% if cs_ded %}<li>{{ R.cs_ded_note.format(n=cs_ded) }}</li>
-          {% else %}<li>{{ R.cs_none }}</li>{% endif %}
-          {% if gen_any %}<li>{{ R.hands_on.format(a=gen_done, b=gen_any) }}</li>{% endif %}
+        <ul class="rp-notes rp-notes-plain">
+          {% if cs_n %}<li>{{ R.cs_ded_note.format(n=cs_n) }}</li>{% endif %}
+          {% if cs_other %}<li>{{ R.cs_other_note.format(n=cs_other) }}</li>{% endif %}
+          {% if not cs_n and not cs_other %}<li>{{ R.cs_none }}</li>{% endif %}
         </ul>
       </div>
       <div class="rp-card">
         <div class="rp-card-head">{{ R.card_sel }}</div>
-        <div class="rp-score">{{ sel_score }}<span class="rp-score-max">/ 50</span></div>
-        {% if dims.sel.avg is not none %}<div class="rp-cohort">{{ cmp_label }} {{ dims.sel.avg }} · {{ dims.sel.rank }} · {{ dims.sel.top }}</div>{% endif %}
-        <ul class="rp-notes">
-          {% if sep_label %}<li>{{ R.sep_pfx }}{{ sep_label }}</li>{% endif %}
-          {% if sel_ded %}<li>{{ R.sel_ded_note.format(n=sel_ded) }}</li>
-          {% else %}<li>{{ R.sel_none }}</li>{% endif %}
-        </ul>
+        {% if sel.n %}<div class="rp-score">{{ sel.score }}<span class="rp-score-max">/ {{ sel.max }}</span></div>{% endif %}
+        {% if not sel.n %}<ul class="rp-notes rp-notes-plain"><li>{{ R.sel_not_rated }}</li></ul>{% endif %}
       </div>
     </div>
 
@@ -261,6 +283,29 @@
     <p class="rp-foot">{{ R.ab_foot.format(n=expr_qn, m=expr_max) }}</p>
   </section>
 
+  <!-- ========== 02a ENGLISH ABILITIES ========== -->
+  {% if eng_abilities %}
+  <section class="rp-page">
+    {{ pagehead(R.eab_title.format(n=eng_abilities | length), R.ab_sub.format(cmp=(cmp_label | lower if rlang == 'en' else cmp_label))) }}
+    <p class="rp-explain">{{ R.eab_explain.format(cmp=(cmp_label | lower if rlang == 'en' else cmp_label), n=eng_abilities | length) }}</p>
+    <div class="rp-radar-row">
+      {% if eng_radar %}<div class="rp-radar">{{ eng_radar | safe }}</div>{% endif %}
+      <table class="rp-table rp-ability-table">
+        <tr><th>{{ R.th_ability }}</th><th>{{ R.th_evidence }}</th><th>{{ R.th_score }}</th><th>{{ R.th_cohort_avg }}</th></tr>
+        {% for a in eng_abilities %}
+        <tr>
+          <td><b>{{ a.disp }}</b></td>
+          <td class="muted small">{{ a.evidence }}</td>
+          <td>{% if a.observed %}<b>{{ a.score }}</b> / {{ a.max }}{% else %}<span class="rp-no">{{ R.not_observed }}</span>{% endif %}</td>
+          <td class="muted small">{% if a.avg_pct is not none %}{{ (a.avg_pct * a.max) | round(1) }} / {{ a.max }}{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+    <p class="rp-foot">{{ R.eab_foot }}</p>
+  </section>
+  {% endif %}
+
   <!-- ========== 02b LEARNING FOUNDATIONS REFERENCE (PTKLF) ========== -->
   {% if dev_rows %}
   <section class="rp-page rp-dev">
@@ -271,7 +316,6 @@
       <span class="rp-dev-url">{{ stages_url.split('://')[-1].split('/')[0] }}</span></p>
     <div class="rp-dev-legend">
       <span><i class="rp-dv-sw rp-dv-top"></i>{{ R.dev_lg_top }}</span>
-      <span><i class="rp-dv-sw rp-dv-on"></i>{{ R.dev_lg_on }}</span>
       <span><i class="rp-dv-sw rp-dv-part"></i>{{ R.dev_lg_part }}</span>
       <span><i class="rp-dv-sw"></i>{{ R.dev_lg_none }}</span>
       <span class="rp-dev-key">{{ R.dev_lg_child.format(lv=st.level) }}</span>
@@ -312,6 +356,15 @@
     <p class="rp-explain">{{ R.task_explain }}</p>
 
     <div class="rp-keep">
+    {% if not parent_mode and ai_notes %}
+    <div class="ain-bar no-print" id="ain-bar" data-rlang="{{ rlang }}" data-working="{{ t('ain.working') }}" data-failed="{{ t('ain.failed') }}">
+      <b>{{ t('ain.bar') }}</b>
+      <span>{{ t('ain.counts').format(ok=ai_counts.ok, todo=ai_counts.missing + ai_counts.stale, unclear=ai_counts.unclear) }}</span>
+      <button type="button" class="btn btn-sm" id="ain-gen"{% if not (ai_counts.missing + ai_counts.stale) %} disabled{% endif %}>{{ t('ain.gen') }}</button>
+      <span class="ain-msg" id="ain-msg"></span>
+      <div class="muted small">{{ t('ain.bar_hint') }}</div>
+    </div>
+    {% endif %}
     <div class="rp-dim-head">{{ R.sec_math }}</div>
     {{ statbar(dims.math, R.max_fmt.format(math_max), cmp_label) }}
     {{ analysisbox(analysis.math) }}
@@ -335,7 +388,7 @@
             {% if r and r.expression is not none %}<b>{{ r.expression }}</b> / 2{% else %}<span class="rp-no">—</span>{% endif %}
           {% else %}<span class="muted small">—</span>{% endif %}
         </td>
-        {% if math_has_notes %}<td class="muted small">{{ r.note if r and r.note }}</td>{% endif %}
+        {% if math_has_notes %}<td class="muted small">{{ note(r.note if r and r.note else '', 'task:' ~ q.code) }}</td>{% endif %}
       </tr>
       {% endfor %}
     </table>
@@ -376,7 +429,7 @@
           {% for text in R.means_std %}<div class="{{ 'rp-means-on' if (2 - loop.index0) == got }}"><b>{{ 2 - loop.index0 }}</b> {{ text }}</div>{% endfor %}</td>
         {% else %}<td class="muted small">—</td>{% endif %}
         {% endif %}
-        {% if eng_has_notes %}<td class="muted small">{{ r.note if r and r.note }}</td>{% endif %}
+        {% if eng_has_notes %}<td class="muted small">{{ note(r.note if r and r.note else '', 'task:' ~ q.code) }}</td>{% endif %}
       </tr>
       {% endfor %}
     </table>
@@ -418,7 +471,7 @@
         <div class="rp-stage-head">{{ stage_disp.get(sep_stage, sep_stage) }}</div>
         {% if sep_label %}
         <div class="rp-stage-val">{{ sep_label }}</div>
-        {% if sep and sep.note %}<div class="muted small">{{ sep.note }}</div>{% endif %}
+        {% if sep and sep.note %}<div class="muted small">{{ note(sep.note, 'obs:' ~ sep.id) }}</div>{% endif %}
         {% else %}<div class="rp-no">{{ R.not_recorded }}</div>{% endif %}
       </div>
       {% endif %}
@@ -431,10 +484,10 @@
           <div class="rp-dim-line"><span class="rp-dim-k">{{ label }}</span><b>{{ value }}</b></div>
           {% endfor %}
         </div>
-        {% if o and o.note %}<div class="muted small">{{ o.note }}</div>{% endif %}
+        {% if o and o.note %}<div class="muted small">{{ note(o.note, 'obs:' ~ o.id) }}</div>{% endif %}
         {% elif o and (o.response or o.note) %}
         {% if o.response %}<div class="rp-stage-val">{{ resp_label.get(o.response, o.response) }}</div>{% endif %}
-        {% if o.note %}<div class="muted small">{{ o.note }}</div>{% endif %}
+        {% if o.note %}<div class="muted small">{{ note(o.note, 'obs:' ~ o.id) }}</div>{% endif %}
         {% else %}<div class="rp-no">{{ R.not_recorded }}</div>{% endif %}
       </div>
       {% endfor %}
@@ -449,7 +502,7 @@
       {% endfor %}
     </div>
     {% endif %}
-    {% if story_note %}<div class="muted small rp-story-note">{{ story_note }}</div>{% endif %}
+    {% if story_note %}<div class="muted small rp-story-note">{{ note(story_note, story_note_key) }}</div>{% endif %}
     {% endif %}
 
     {% if circle %}
@@ -461,7 +514,7 @@
         <td class="muted small">{% if o.prompt_index %}P{{ o.prompt_index }}{% if o.prompt_index <= prompts | length %} · {{ prompts[o.prompt_index - 1] }}{% endif %}{% endif %}</td>
         <td><span class="rp-tag {{ 'rp-tag-good' if o.response == 'independent' else ('rp-tag-mid' if o.response == 'prompted') }}">
           {% if o.response == 'independent' %}{{ R.circle_indep }}{% elif o.response == 'prompted' %}{{ R.circle_prompted }}{% else %}{{ R.circle_none }}{% endif %}</span></td>
-        <td class="muted small">{{ o.note }}</td>
+        <td class="muted small">{{ note(o.note, 'obs:' ~ o.id) }}</td>
       </tr>
       {% endfor %}
     </table>
@@ -472,21 +525,34 @@
   <!-- ========== 04b SEL & CLASSROOM SKILLS ========== -->
   <section class="rp-page">
     {{ pagehead(R.sel_page_title, R.sel_page_sub) }}
-    <div class="rp-dim-head">{{ R.sel_head }}</div>
-    {{ statbar(dims.sel, R.max_fmt.format(50), cmp_label) }}
-    <div class="rp-dim-head" style="margin-top:10px">{{ R.cs_head }}</div>
-    {{ statbar(dims.cs, R.max_fmt.format(50), cmp_label) }}
-
+    <div class="rp-dim-head">{{ R.sel_head }}{% if sel.n %} · {{ sel.score }} / {{ sel.max }}{% endif %}</div>
+    {% if sel.n %}
+    <table class="rp-table rp-sel-table">
+      <tr><th>{{ R.th_stage }}</th><th>{{ R.th_sel_item }}</th><th>{{ R.th_sel_seen }}</th><th>{{ R.th_points }}</th></tr>
+      {% for it in sel['items'] %}
+      <tr>
+        <td class="muted small">{{ stage_disp.get(it.stage, it.stage) }}</td>
+        <td>{{ it.label if it.d else R.sel_sep_item }}</td>
+        <td>{{ it.disp if it.d else sep_label }}</td>
+        <td><b>{{ it.pts }}</b> / 2</td>
+      </tr>
+      {% endfor %}
+      <tr class="rp-sel-total"><td colspan="3">{{ R.sel_total }}</td><td><b>{{ sel.score }}</b> / {{ sel.max }}</td></tr>
+    </table>
+    <p class="rp-foot">{{ R.sel_foot }}</p>
+    {% else %}
+    <p class="muted">{{ R.sel_not_rated }}</p>
+    {% endif %}
+    <div class="rp-dim-head" style="margin-top:14px">{{ R.ev_head }}</div>
     {% if events %}
     <table class="rp-table" style="margin-top:12px">
-      <tr><th>{{ R.th_time }}</th><th>{{ R.th_stage }}</th><th>{{ R.th_area }}</th><th>{{ R.th_points }}</th><th>{{ R.th_what }}</th><th>{{ R.th_support }}</th></tr>
+      <tr><th>{{ R.th_time }}</th><th>{{ R.th_stage }}</th><th>{{ R.th_area }}</th><th>{{ R.th_what }}</th><th>{{ R.th_support }}</th></tr>
       {% for ev in events %}
       <tr>
         <td class="muted small">{{ ev.created_at.strftime('%H:%M') }}</td>
         <td class="muted small">{{ stage_disp.get(ev.stage, ev.stage) }}</td>
         <td>{{ R.area_sel if ev.category == 'SEL' else R.area_cs }}</td>
-        <td class="rp-ded">&minus;{{ ev.points }}</td>
-        <td>{% if ev.followed %}<b>{{ R.dz_item.format(n=ev.count or 1) }}</b> · {{ R.dz_yes if ev.followed == 'yes' else R.dz_no }}{% if ev.reason %}<div class="muted small">{{ ev.reason }}</div>{% endif %}{% else %}{{ ev.reason }}{% endif %}</td>
+        <td>{% if ev.followed %}<b>{{ R.dz_item.format(n=ev.count or 1) }}</b> · {{ R.dz_yes if ev.followed == 'yes' else R.dz_no }}{% if ev.reason %}<div class="muted small">{{ note(ev.reason, 'ev:' ~ ev.id) }}</div>{% endif %}{% else %}{{ note(ev.reason, 'ev:' ~ ev.id) }}{% endif %}</td>
         <td class="muted small">{{ ev.support }}</td>
       </tr>
       {% endfor %}

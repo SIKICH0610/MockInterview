@@ -26,6 +26,38 @@ class Teacher(Base):
     is_owner = Column(Boolean, default=False)
     active = Column(Boolean, default=True)
     password_hash = Column(String(256), default="")
+    # the child this teacher has started and not finished (app/leave.py); plain integer, cleared when done
+    lock_student_id = Column(Integer, nullable=True)
+
+
+class AppSetting(Base):
+    """Small site-wide settings (key -> value), e.g. the admin code that lets a teacher leave an unfinished child."""
+
+    __tablename__ = "app_settings"
+    key = Column(String(64), primary_key=True)
+    value = Column(Text, default="")
+
+
+class AiNote(Base):
+    """A teacher's short note rewritten for parents (app/ainotes.py). The teacher's own words stay where
+    they were written; this row holds the parent wording in both languages.
+
+    key: "task:M02" (a task's note), "obs:123" (a team-part note), "ev:45" (a distraction note).
+    status: ok / unclear (the note could not be understood: nothing is shown to parents) / skip (a
+    placeholder such as "N/A"). src_hash says which note text and result the wording was made from."""
+
+    __tablename__ = "ai_notes"
+    __table_args__ = (UniqueConstraint("student_id", "key"),)
+    id = Column(Integer, primary_key=True)
+    student_id = Column(Integer, ForeignKey("students.id"), nullable=False, index=True)
+    key = Column(String(48), nullable=False)
+    src_hash = Column(String(40), default="")
+    text_en = Column(Text, default="")
+    text_zh = Column(Text, default="")
+    status = Column(String(12), default="ok")
+    edited = Column(Boolean, default=False)  # changed by a teacher: never overwritten automatically
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
 
 class AssessSession(Base):
@@ -35,6 +67,9 @@ class AssessSession(Base):
     label = Column(String(120), nullable=False)  # e.g. "Morning Session A"
     paper_id = Column(Integer, ForeignKey("papers.id"), nullable=True)
     notes = Column(Text, default="")
+    # the autumn the children of this session start school ("Grade in 2027" on the report cover);
+    # empty = worked out from the date (app/entry_year.py)
+    entry_year = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.now)
 
     paper = relationship("Paper")
@@ -70,6 +105,10 @@ class Student(Base):
     course = Column(String(255), default="")  # enrolled class (interview content)
     # parent/guardian email(s) for sending the report; several are comma-separated
     parent_email = Column(String(255), default="")
+    followup_email = Column(String(255), default="")  # follow-up teacher of a child with no long-term class: gets a hidden copy of the report email
+    # marked "did not attend" by an admin: teachers do not see or score this child
+    absent = Column(Boolean, default=False)
+    leave_ok = Column(Boolean, default=False)  # an admin code was entered: teachers may leave this child unfinished
     created_at = Column(DateTime, default=datetime.now)
 
     session = relationship("AssessSession", back_populates="students")
@@ -165,6 +204,11 @@ class StageDimDef(Base):
     label_zh = Column(String(160), default="")
     options = Column(Text, nullable=False)
     sort = Column(Integer, default=0)
+    # no longer rated: teachers do not see it, but what was recorded under it still shows on those reports
+    retired = Column(Boolean, default=False)
+    # sessions held on or after this date (YYYY-MM-DD) neither show nor count the item, even where a teacher
+    # still recorded it; earlier sessions keep it as it was on their reports
+    retired_from = Column(String(10), default="")
 
     paper = relationship("Paper")
 

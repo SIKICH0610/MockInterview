@@ -149,7 +149,7 @@ def build_analysis(
             else f"{_join(lang, dim_growth)} will benefit from continued practice."
         )
     if sel_ded == 0 and cs_ded == 0 and n_events == 0:
-        g.append("全程未记录社会情感或课堂行为方面的扣分事件。" if zh else "No social-emotional or classroom-behavior concerns were recorded.")
+        g.append("全程未记录到社会情感或课堂行为方面需要关注的情况。" if zh else "No social-emotional or classroom-behavior concerns were recorded.")
     elif n_events:
         g.append(
             (f"老师记录了 {n_events} 次支持事件，详见下方事件明细。")
@@ -174,7 +174,7 @@ def build_analysis(
     if sep_phrase:
         o.append((f"{sep_phrase.capitalize()}." if not zh else f"{sep_phrase}。"))
     if sel_ded == 0 and cs_ded == 0 and n_events == 0 and o:
-        o.append("全程未记录行为或情绪方面的扣分。" if zh else "No behavior or SEL deductions were recorded.")
+        o.append("全程未记录到行为或情绪方面需要关注的情况。" if zh else "No behavior or social-emotional concerns were recorded.")
     out["overview"] = ("" if zh else " ").join(o)
 
     return out

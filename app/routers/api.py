@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..models import AssessSession, Event, Group, ItemRecord, Review, StageObs, Student, Summary, Teacher
 
+from .. import leave
+
 router = APIRouter(prefix="/api")
 
 
@@ -84,6 +86,43 @@ def ai_summary(request: Request, payload: dict = Body(...), db: Session = Depend
     else:
         out["zh_error"] = zh
     return out
+
+
+@router.post("/ainotes/generate")
+def ainotes_generate(request: Request, payload: dict = Body(...), db: Session = Depends(get_db)):
+    """Parent wording for a child's notes: writes what is missing or out of date; `keys` writes those again."""
+    from .. import ainotes
+
+    student = db.get(Student, _coerce_int(payload.get("student_id")) or 0)
+    me = _me(request)
+    if not student:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "student not found"})
+    if not _can_touch(me, student):
+        return JSONResponse(status_code=403, content=FORBIDDEN)
+    keys = payload.get("keys")
+    keys = [str(k) for k in keys] if isinstance(keys, list) else None
+    ok, err, n = ainotes.generate(db, student, keys, me.id if me else None)
+    if not ok:
+        return {"ok": False, "error": err}
+    _, counts = ainotes.state(db, student)
+    return {"ok": True, "written": n, "counts": counts}
+
+
+@router.post("/ainotes/save")
+def ainotes_save(request: Request, payload: dict = Body(...), db: Session = Depends(get_db)):
+    """A teacher's own parent wording for one note (one language)."""
+    from .. import ainotes
+
+    student = db.get(Student, _coerce_int(payload.get("student_id")) or 0)
+    me = _me(request)
+    if not student:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "student not found"})
+    if not _can_touch(me, student):
+        return JSONResponse(status_code=403, content=FORBIDDEN)
+    lang = "zh" if payload.get("lang") == "zh" else "en"
+    if not ainotes.save_edit(db, student, str(payload.get("key") or ""), lang, str(payload.get("text") or "")[:1000], me.id if me else None):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "no such note"})
+    return {"ok": True}
 
 
 @router.post("/summary/translate")
@@ -245,8 +284,25 @@ def upsert_record(request: Request, payload: dict = Body(...), db: Session = Dep
     rec.teacher_id = teacher_id
     rec.rev += 1
     rec.updated_at = datetime.now()
+    leave.hold(db, request, me, student)  # this teacher finishes this child before moving on
     db.commit()
     return {"ok": True, "rev": rec.rev, "by": tname, "academic": rec.academic}
+
+
+@router.post("/leave/unlock")
+def leave_unlock(request: Request, payload: dict = Body(...), db: Session = Depends(get_db)):
+    """An admin code lets the teacher leave a child whose scores or comments are not complete."""
+    student = db.get(Student, _coerce_int(payload.get("student_id")) or 0)
+    me = _me(request)
+    if not student:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "student not found"})
+    if not _can_touch(me, student):
+        return JSONResponse(status_code=403, content=FORBIDDEN)
+    if not leave.code_ok(db, payload.get("code")):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_code", "unset": not leave.get_code(db)})
+    leave.release(db, request, me, student)
+    db.commit()
+    return {"ok": True}
 
 
 @router.post("/drag/check")
@@ -294,6 +350,7 @@ def drag_check(request: Request, payload: dict = Body(...), db: Session = Depend
     rec.teacher_id = me.id if me else rec.teacher_id
     rec.rev = (rec.rev or 0) + 1
     rec.updated_at = datetime.now()
+    leave.hold(db, request, me, student)
     db.commit()
     return {"ok": True, "result": res, "current": _serialize_record(rec, db)}
 
@@ -365,6 +422,8 @@ def set_distraction(request: Request, payload: dict = Body(...), db: Session = D
         return JSONResponse(status_code=403, content=FORBIDDEN)
     _lock_student(db, student_id)
     stage = str(payload.get("stage") or "")
+    # the team page only sends the two counters: the note written on the child's own page is kept
+    keep_reason = "reason" not in payload
     reason = str(payload.get("reason") or "").strip()
     items = []
     for followed in ("yes", "no"):
@@ -380,6 +439,8 @@ def set_distraction(request: Request, payload: dict = Body(...), db: Session = D
             db.add(ev)
         for r in rows[1:]:
             db.delete(r)
+        if keep_reason:
+            reason = ev.reason or ""
         if (ev.count, ev.reason or "") != (count, reason):
             ev.teacher_id = me.id if me else ev.teacher_id  # only the counter that was changed gets a new "recorded by"
         ev.count, ev.points, ev.reason = count, count * DISTRACTION_POINTS[followed], reason
@@ -392,6 +453,62 @@ def set_distraction(request: Request, payload: dict = Body(...), db: Session = D
                       "reason": ev.reason, "by": tname, "time": (ev.created_at or datetime.now()).strftime("%H:%M")})
     db.commit()
     return {"ok": True, "items": items}
+
+
+def _dz_items(db, student_id):
+    """Every distraction record of a child, newest first, and the two totals."""
+    rows = (db.query(Event).filter(Event.student_id == student_id, Event.followed.in_(("yes", "no")))
+            .order_by(Event.created_at.desc(), Event.id.desc()).all())
+    names = {t.id: t.name for t in db.query(Teacher).all()}
+    totals = {"yes": 0, "no": 0}
+    items = []
+    for ev in rows:
+        totals[ev.followed] += ev.count or 1
+        items.append({"id": ev.id, "stage": ev.stage, "count": ev.count or 1, "followed": ev.followed, "points": ev.points,
+                      "reason": ev.reason or "", "by": names.get(ev.teacher_id, ""),
+                      "time": (ev.created_at or datetime.now()).strftime("%H:%M")})
+    return items, totals
+
+
+@router.post("/event/bump")
+def bump_distraction(request: Request, payload: dict = Body(...), db: Session = Depends(get_db)):
+    """One tap on a distraction counter. The two counters ("came back" 1 point, "did not come back" 2 points)
+    are shared by the whole session: every page shows the child's total. A tap adds one to the part the
+    teacher is in; taking one back uses that part's record first, then the newest record of that kind."""
+    student_id = int(payload["student_id"])
+    student = db.get(Student, student_id)
+    if not student:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "student not found"})
+    me = _me(request)
+    if not _can_touch(me, student):
+        return JSONResponse(status_code=403, content=FORBIDDEN)
+    followed = str(payload.get("followed") or "")
+    d = _coerce_int(payload.get("d")) or 0
+    if followed not in ("yes", "no") or d not in (1, -1):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "bad request"})
+    _lock_student(db, student_id)
+    stage = str(payload.get("stage") or "")
+    q = db.query(Event).filter(Event.student_id == student_id, Event.followed == followed)
+    here = q.filter(Event.stage == stage).order_by(Event.created_at.desc(), Event.id.desc()).first()
+    if d == 1:
+        ev = here
+        if ev is None:
+            ev = Event(student_id=student_id, category=DISTRACTION_AREA, stage=stage, support="", followed=followed, count=0, reason="")
+            db.add(ev)
+        ev.count = min(99, (ev.count or 0) + 1)
+        ev.teacher_id = me.id if me else ev.teacher_id
+        ev.points = ev.count * DISTRACTION_POINTS[followed]
+    else:
+        ev = here or q.order_by(Event.created_at.desc(), Event.id.desc()).first()
+        if ev is not None:
+            if (ev.count or 1) <= 1:
+                db.delete(ev)
+            else:
+                ev.count = (ev.count or 1) - 1
+                ev.points = ev.count * DISTRACTION_POINTS[followed]
+    db.commit()
+    items, totals = _dz_items(db, student_id)
+    return {"ok": True, "items": items, "totals": totals}
 
 
 @router.post("/event/delete")
@@ -552,7 +669,6 @@ def upsert_stage_dim(request: Request, payload: dict = Body(...), db: Session = 
         return JSONResponse(status_code=400, content={"ok": False, "error": "bad dim"})
     if value and value not in [en for en, _ in entry["options"]]:
         return JSONResponse(status_code=400, content={"ok": False, "error": "bad value"})
-
     rows = (
         db.query(StageObs)
         .filter(
@@ -615,15 +731,6 @@ def set_student_group(request: Request, payload: dict = Body(...), db: Session =
     if not st:
         return JSONResponse(status_code=404, content={"ok": False})
     gid = payload.get("group_id")
-    if gid:
-        # a group holds one grade only
-        other = (db.query(Student.level).filter(Student.group_id == int(gid), Student.id != st.id, Student.level != st.level).first())
-        if other:
-            from ..i18n import t
-
-            g = db.get(Group, int(gid))
-            return JSONResponse(status_code=409, content={"ok": False, "error": "mixed grades", "message": t("gb.mixed").format(
-                name=st.name, level=st.level, group=g.name if g else "", other=other[0])})
     st.group_id = int(gid) if gid else None
     db.commit()
     return {"ok": True}
@@ -645,60 +752,16 @@ def randomize_groups(request: Request, payload: dict = Body(...), db: Session = 
     if not s or not groups:
         return JSONResponse(status_code=400, content={"ok": False, "error": "no groups"})
     students = db.query(Student).filter_by(session_id=sid).all()
-    plan, unknown = plan_groups(students, groups, qbank.paper_levels(db, s.paper_id or qbank.default_paper_id(db)))
-    if plan is None:
-        grades = sorted({st.level for st in students if st not in unknown})
-        return JSONResponse(status_code=400, content={"ok": False, "error": "too few groups", "message": t("gb.rand_few").format(
-            grades=len(grades), names=" / ".join(grades), groups=len(groups))})
-    parts = []
-    for level, gs, sts in plan:
-        random.shuffle(sts)
-        for i, st in enumerate(sts):
-            st.group_id = gs[i % len(gs)].id
-        parts.append(t("gb.rand_part").format(level=level, groups=", ".join(g.name for g in gs), n=len(sts)))
-    used = {g.id for _, gs, _ in plan for g in gs}
-    for st in unknown:
-        st.group_id = None
+    # grades may share a group (each child simply gets the task cards of their own grade): everyone is dealt out evenly
+    random.shuffle(students)
+    for i, st in enumerate(students):
+        st.group_id = groups[i % len(groups)].id
     db.commit()
-    message = t("gb.rand_done") + " " + "; ".join(parts)
-    if unknown:
-        message += " " + t("gb.rand_unknown").format(n=len(unknown))
-    empty = [g.name for g in groups if g.id not in used]
+    message = t("gb.rand_done")
+    empty = [g.name for g in groups[len(students):]]
     if empty:
         message += " " + t("gb.rand_empty").format(names=", ".join(empty))
     return {"ok": True, "message": message}
-
-
-def plan_groups(students, groups, levels):
-    """Which groups each grade gets, so that no group mixes grades.
-
-    Returns ([(level, [groups], [students])], [students whose grade is not in the interview]);
-    the plan is None when there are fewer groups than grades. Every grade gets at least one group;
-    the remaining groups go, one at a time, to the grade with the most children per group, so group
-    sizes stay as even as the grades allow (a small grade simply ends up with a smaller group).
-    Groups are handed out in list order: the first groups to the first grade, and so on."""
-    by_level, unknown = {}, []
-    for st in students:
-        if st.level in levels:
-            by_level.setdefault(st.level, []).append(st)
-        else:
-            unknown.append(st)
-    order = [lv for lv in levels if lv in by_level]
-    if not order:
-        return [], unknown
-    if len(groups) < len(order):
-        return None, unknown
-    share = {lv: 1 for lv in order}
-    for _ in range(len(groups) - len(order)):
-        lv = max(order, key=lambda x: (len(by_level[x]) / share[x], -order.index(x)))
-        if len(by_level[lv]) <= share[lv]:  # every group of every grade would have at most one child: leave the rest empty
-            break
-        share[lv] += 1
-    plan, i = [], 0
-    for lv in order:
-        plan.append((lv, groups[i:i + share[lv]], by_level[lv]))
-        i += share[lv]
-    return plan, unknown
 
 
 @router.post("/student/level")
@@ -714,12 +777,9 @@ def set_student_level(request: Request, payload: dict = Body(...), db: Session =
     level = str(payload.get("level") or "")
     if level not in qbank.paper_levels(db, st.session.paper_id or qbank.default_paper_id(db)):
         return JSONResponse(status_code=400, content={"ok": False, "error": "bad level"})
-    st.level = level
-    moved_out = False
-    if st.group_id and db.query(Student.id).filter(Student.group_id == st.group_id, Student.id != st.id, Student.level != level).first():
-        st.group_id, moved_out = None, True  # its group belongs to another grade now: back to "not grouped"
+    st.level = level  # the child stays in their group: a group may hold several grades
     db.commit()
-    return {"ok": True, "ungrouped": moved_out}
+    return {"ok": True, "ungrouped": False}
 
 
 @router.post("/student/email")
@@ -753,6 +813,39 @@ def set_group_teacher(request: Request, payload: dict = Body(...), db: Session =
     if not g:
         return JSONResponse(status_code=404, content={"ok": False})
     tid = payload.get("teacher_id")
+    old = db.get(Teacher, g.teacher_id) if g.teacher_id else None
     g.teacher_id = int(tid) if tid else None
+    new = db.get(Teacher, g.teacher_id) if g.teacher_id else None
+    # a name that ends with the old teacher's name ("106 · Jennifer", or just "Jennifer") follows the new teacher
+    if old and new and old.id != new.id:
+        head, sep, tail = g.name.rpartition(" · ")
+        if tail.strip().lower() == old.name.strip().lower():
+            name = (head + sep + new.name.strip())[:80]
+            if not _group_name_taken(db, g, name):
+                g.name = name
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "name": g.name}
+
+
+def _group_name_taken(db, g, name):
+    key = name.strip().lower()
+    return any(x.id != g.id and x.name.strip().lower() == key for x in db.query(Group).filter_by(session_id=g.session_id).all())
+
+
+@router.post("/group/rename")
+def rename_group(request: Request, payload: dict = Body(...), db: Session = Depends(get_db)):
+    """Change a group's name. Children, their records and the teacher in charge stay as they are."""
+    denied = _require_admin(request)
+    if denied:
+        return denied
+    g = db.get(Group, int(payload["group_id"]))
+    if not g:
+        return JSONResponse(status_code=404, content={"ok": False})
+    name = " ".join(str(payload.get("name") or "").split())[:80]
+    if not name:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "empty", "name": g.name})
+    if _group_name_taken(db, g, name):
+        return JSONResponse(status_code=409, content={"ok": False, "error": "taken", "name": g.name})
+    g.name = name
+    db.commit()
+    return {"ok": True, "name": g.name}

@@ -67,7 +67,7 @@ def _tracked():
     return Student, Group, (ItemRecord, StageObs, Event, Review, Summary, ReportPdf)
 
 
-ROSTER_FIELDS = ("group_id", "level", "name")
+ROSTER_FIELDS = ("group_id", "level", "name", "absent")
 
 
 def _changed(obj, names):

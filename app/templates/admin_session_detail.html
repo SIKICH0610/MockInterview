@@ -15,6 +15,13 @@
 </div>
 <div class="muted small" style="margin-top:-10px; margin-bottom:14px;">{{ t('gb.steps') }}</div>
 {% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+<form class="inline-form entry-year-form" method="post" action="/admin/sessions/{{ s.id }}/entry-year" style="margin-bottom:14px">
+  <label>{{ t('entry.label') }}
+    <input type="number" name="year" min="2020" max="2100" step="1" value="{{ s.entry_year or '' }}" placeholder="{{ entry_auto }}" style="width:100px">
+  </label>
+  <button class="btn btn-ghost btn-sm" type="submit">{{ t('btn.save') }}</button>
+  <span class="muted small">{{ t('entry.hint').format(y=entry_auto) }}</span>
+</form>
 
 <div class="card">
   <div class="card-head"><span class="sec-num">01</span> {{ t('admin.import') }}</div>
@@ -102,7 +109,7 @@
   <div class="group-row">
     {% for g in groups %}
     <div class="group-card" data-group="{{ g.id }}">
-      <div class="group-name">{{ g.name }}</div>
+      <div class="group-name"><span class="grp-name" data-group="{{ g.id }}" data-name="{{ g.name }}" role="button" tabindex="0" title="{{ t('grp.rename') }}">{{ g.name }}</span></div>
       <div class="group-count">{{ g.students | length }} {{ t('n.students') }}</div>
       <select class="group-teacher" data-group="{{ g.id }}">
         <option value="">{{ t('opt.no_teacher') }}</option>
@@ -130,17 +137,27 @@
   {% endif %}
 </div>
 
-<div class="card">
+<div class="card" id="students">
   <div class="card-head"><span class="sec-num">03</span> {{ t('admin.students') }} <span class="muted">({{ students | length }})</span></div>
   {% if students %}
+  <form method="post" action="/admin/sessions/{{ s.id }}/students/delete-many" id="st-bulk" class="st-bulk"
+        data-confirm="{{ t('confirm.remove_students') }}" data-confirm-data="{{ t('confirm.remove_students_data') }}"
+        data-confirm-all="{{ t('confirm.remove_all_students') }}" data-type="{{ t('confirm.type_delete') }}">
+    <input type="hidden" name="ids" id="st-bulk-ids">
+    <span class="muted small" id="st-bulk-count" data-fmt="{{ t('students.selected') }}"></span>
+    <button class="btn btn-danger btn-sm" type="submit" id="st-bulk-go" disabled>{{ t('btn.remove_selected') }}</button>
+    <button class="btn btn-danger btn-sm" type="button" id="st-bulk-all">{{ t('btn.remove_all_students') }}</button>
+  </form>
   <table class="table">
     <tr>
+      <th class="st-pick-col"><input type="checkbox" id="st-pick-all" title="{{ t('students.pick_all') }}" aria-label="{{ t('students.pick_all') }}"></th>
       <th>{{ t('label.name') }}</th><th>{{ t('label.id') }}</th><th>{{ t('th.parent_email') }}</th><th>{{ t('th.grade') }}</th>
       <th>{{ t('th.course') }}</th><th>{{ t('label.level') }}</th><th>{{ t('th.group') }}</th><th></th>
     </tr>
     {% for st in students %}
-    <tr>
-      <td>{{ st.name }}</td>
+    <tr{% if st.absent %} class="st-absent"{% endif %}>
+      <td class="st-pick-col"><input type="checkbox" class="st-pick" value="{{ st.id }}" data-has="{{ 1 if st.id in with_data else 0 }}" aria-label="{{ st.name }}"></td>
+      <td>{{ st.name }}{% if st.id in with_data %} <span class="st-has" title="{{ t('students.has_data') }}">●</span>{% endif %}{% if st.absent %} <span class="st-absent-tag">{{ t('students.absent') }}</span>{% endif %}</td>
       <td class="muted">{{ st.external_id }}</td>
       <td><input type="text" class="student-email {{ 'em-missing' if not st.parent_email }}" data-student="{{ st.id }}"
                  value="{{ st.parent_email or '' }}" placeholder="{{ t('placeholder.parent_email') }}"></td>
@@ -162,6 +179,10 @@
         </select>
       </td>
       <td class="t-actions">
+        <form method="post" action="/admin/students/{{ st.id }}/absent" class="inline">
+          <input type="hidden" name="absent" value="{{ 0 if st.absent else 1 }}">
+          <button class="btn btn-ghost btn-sm" type="submit" title="{{ t('students.absent_tip') }}">{{ t('btn.absent_off') if st.absent else t('btn.absent_on') }}</button>
+        </form>
         <form method="post" action="/admin/students/{{ st.id }}/delete" class="inline"
               onsubmit="return confirm('{{ t('confirm.remove_student') }}')">
           <button class="btn btn-danger btn-sm" type="submit">{{ t('btn.remove') }}</button>
@@ -170,6 +191,41 @@
     </tr>
     {% endfor %}
   </table>
+  <script>
+  (function () {
+    const form = document.getElementById("st-bulk"), all = document.getElementById("st-pick-all");
+    const picks = () => Array.from(document.querySelectorAll(".st-pick"));
+    const chosen = () => picks().filter((c) => c.checked);
+    const fmt = (s, o) => s.replace(/\{(\w+)\}/g, (m, k) => (k in o ? o[k] : m));
+    const count = document.getElementById("st-bulk-count"), go = document.getElementById("st-bulk-go");
+    function refresh() {
+      const n = chosen().length;
+      count.textContent = n ? fmt(count.dataset.fmt, { n }) : "";
+      go.disabled = !n;
+      all.checked = n > 0 && n === picks().length;
+      all.indeterminate = n > 0 && n < picks().length;
+    }
+    function ask(list, whole) {
+      const withData = list.filter((c) => c.dataset.has === "1").length;
+      let text = fmt(whole ? form.dataset.confirmAll : form.dataset.confirm, { n: list.length });
+      if (withData) text += "\n\n" + fmt(form.dataset.confirmData, { n: withData });
+      if (!confirm(text)) return false;
+      // records would be lost, or the whole list goes: ask once more by having the word typed
+      if (withData || whole) return (prompt(form.dataset.type) || "").trim().toUpperCase() === "DELETE";
+      return true;
+    }
+    function send(list, whole) {
+      if (!list.length || !ask(list, whole)) return;
+      document.getElementById("st-bulk-ids").value = list.map((c) => c.value).join(",");
+      form.submit();
+    }
+    picks().forEach((c) => c.addEventListener("change", refresh));
+    all.addEventListener("change", () => { picks().forEach((c) => (c.checked = all.checked)); refresh(); });
+    form.addEventListener("submit", (e) => { e.preventDefault(); send(chosen(), false); });
+    document.getElementById("st-bulk-all").addEventListener("click", () => send(picks(), true));
+    refresh();
+  })();
+  </script>
   {% else %}
   <p class="muted">{{ t('admin.no_students') }}</p>
   {% endif %}

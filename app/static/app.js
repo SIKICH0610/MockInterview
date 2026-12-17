@@ -55,10 +55,18 @@ window.__liveStruct0 = window.__liveStruct(document);
     const expression = pick("e");
     const hasIndep = !!card.querySelector('.sbtn[data-kind="i"]'), indep = pick("i");  // counting tasks: done independently or not
     const tv = card.querySelector(".trial-val");
-    const trial = tv && tv.dataset.val !== "" ? parseInt(tv.dataset.val, 10) : null;
+    let trial = tv && tv.dataset.val !== "" ? parseInt(tv.dataset.val, 10) : null;
     const auto = countScore(tv);  // count questions: the score follows from the number right
     if (auto !== undefined) academic = auto;
     let status = null;
+    const ta0 = card.querySelector(".note-ta");
+    // "how many right" starts from 0: once anything else on the card is recorded, an untouched count is 0 right
+    // (not for an older record that has a score but no count)
+    if (tv && trial === null && !tv.dataset.legacy && !card.querySelector(".pill.on") &&
+        (academic !== null || expression !== null || indep !== null || (ta0 && ta0.value.trim() !== ""))) {
+      trial = 0;
+      if (auto !== undefined) academic = 0;
+    }
     if (card.querySelector('.pill[data-status="not_observed"].on')) status = "not_observed";
     else if (card.querySelector('.pill[data-status="not_completed"].on')) status = "not_completed";
     else if (academic !== null || expression !== null || trial !== null || indep !== null) status = "scored";
@@ -95,7 +103,9 @@ window.__liveStruct0 = window.__liveStruct(document);
     const tv = card.querySelector(".trial-val");
     if (tv) {
       tv.dataset.val = rec.trial === null || rec.trial === undefined ? "" : String(rec.trial);
-      tv.textContent = tv.dataset.val === "" ? "–" : tv.dataset.val;
+      if (tv.dataset.val === "" && tv.dataset.hi && rec.status === "scored" && rec.academic !== null && rec.academic !== undefined) tv.dataset.legacy = "1";
+      else delete tv.dataset.legacy;
+      tv.textContent = tv.dataset.val === "" ? (tv.dataset.legacy ? "–" : "0") : tv.dataset.val;
     }
     paintCount(card);
     const ta = card.querySelector(".note-ta");
@@ -151,7 +161,26 @@ window.__liveStruct0 = window.__liveStruct(document);
   function queueSave(card, delay) {
     const key = card.dataset.student + ":" + card.dataset.code;
     clearTimeout(saveTimers.get(key));
-    saveTimers.set(key, setTimeout(() => saveCard(card), delay === undefined ? 350 : delay));
+    saveTimers.set(key, setTimeout(() => { saveTimers.delete(key); runSave(card); }, delay === undefined ? 350 : delay));
+  }
+
+  // saves on their way to the server, so a page can wait for them before it navigates
+  const inflight = new Set();
+  function runSave(card) {
+    const p = saveCard(card).catch(() => {}).finally(() => inflight.delete(p));
+    inflight.add(p);
+    return p;
+  }
+  async function flushSaves() {
+    const ae = document.activeElement;
+    if (ae && ae.classList && ae.classList.contains("note-ta")) ae.blur();  // a comment is saved when its box loses focus
+    Array.from(saveTimers.keys()).forEach((key) => {
+      clearTimeout(saveTimers.get(key)); saveTimers.delete(key);
+      const [sid, code] = key.split(":");
+      const card = document.querySelector('.qcard[data-student="' + sid + '"][data-code="' + code + '"]');
+      if (card) runSave(card);
+    });
+    await Promise.all(Array.from(inflight));
   }
 
   async function saveCard(card) {
@@ -175,6 +204,8 @@ window.__liveStruct0 = window.__liveStruct(document);
       if (nta && nta.value === state.note) nta.defaultValue = nta.value;
       card.dataset.rev = j.rev;
       card.dataset.status = state.status || "";
+      const stv = card.querySelector(".trial-val");
+      if (stv && state.trial === 0 && stv.dataset.val === "") { stv.dataset.val = "0"; stv.textContent = "0"; paintCount(card); }  // saved as 0 right
       card.classList.toggle("st-not_observed", state.status === "not_observed");
       card.classList.toggle("st-not_completed", state.status === "not_completed");
       if (ind) {
@@ -291,7 +322,7 @@ window.__liveStruct0 = window.__liveStruct(document);
       card.querySelectorAll(".pill").forEach((p) => p.classList.remove("on"));
       card.querySelectorAll(".sbtn").forEach((b) => b.classList.remove("on"));
       const tv = card.querySelector(".trial-val");
-      if (tv) { tv.dataset.val = ""; tv.textContent = "–"; }
+      if (tv) { tv.dataset.val = ""; delete tv.dataset.legacy; tv.textContent = "0"; }
       if (!was) pill.classList.add("on");
       queueSave(card, 150);
       return;
@@ -305,7 +336,8 @@ window.__liveStruct0 = window.__liveStruct(document);
       if (step.classList.contains("tplus")) v = v === null ? 1 : Math.min(max, v + 1);
       else v = v === null ? 0 : v === 0 ? null : v - 1;  // from blank, minus records 0; minus again clears it
       tv.dataset.val = v === null ? "" : String(v);
-      tv.textContent = v === null ? "–" : String(v);
+      delete tv.dataset.legacy;
+      tv.textContent = v === null ? "0" : String(v);
       paintCount(card);
       card.querySelectorAll(".pill").forEach((p) => p.classList.remove("on"));
       queueSave(card, 400);
@@ -383,12 +415,63 @@ window.__liveStruct0 = window.__liveStruct(document);
     const stageSel = evForm.querySelector('select[name="stage"]');
     const part = document.getElementById("dz-part"), state = document.getElementById("dz-state");
     const listEl = () => document.getElementById("event-list");  // a live update may redraw it
-    let cur = { yes: 0, no: 0, reason: "" }, busy = false;
-    const dirty = () => busy || note.value.trim() !== cur.reason;
+    // cur: the child's totals over the whole session (what the two counters show, shared with the team pages);
+    // here: what is recorded under the part chosen in the list (its sub-total and its note)
+    let cur = { yes: 0, no: 0 }, here = { yes: 0, no: 0, reason: "" }, busy = false;
+    const dirty = () => busy || note.value.trim() !== here.reason;
     function paint() {
       out.yes.textContent = cur.yes; out.no.textContent = cur.no;
       evForm.querySelectorAll(".dz-undo").forEach((b) => { b.disabled = cur[b.dataset.for] === 0; });
-      part.textContent = part.dataset.tpl.replace("{n}", cur.yes + cur.no).replace("{p}", cur.yes + 2 * cur.no);
+      part.textContent = part.dataset.tpl.replace("{n}", here.yes + here.no).replace("{p}", here.yes + 2 * here.no);
+    }
+    function totals() {
+      const lis = [...listEl().querySelectorAll("li")].filter((li) => li.dataset.followed);
+      const sum = (k) => lis.filter((li) => li.dataset.followed === k).reduce((t, li) => t + (parseInt(li.dataset.count || "0", 10) || 0), 0);
+      return { yes: sum("yes"), no: sum("no") };
+    }
+    const stageText = (v) => { const o = [...stageSel.options].find((x) => x.value === v); return o ? o.text : v; };
+    function addLi(list, it) {
+      const li = document.createElement("li");
+      li.dataset.id = it.id; li.dataset.count = it.count; li.dataset.points = it.points;
+      li.dataset.stage = it.stage; li.dataset.followed = it.followed; li.dataset.reason = it.reason || "";
+      li.innerHTML =
+        '<span class="ev-stage"></span><span class="ev-dz"></span>' +
+        '<span class="ev-follow ev-follow-' + (it.followed === "yes" ? "yes" : "no") + '"></span>' +
+        '<span class="ev-points">−' + parseInt(it.points, 10) + "</span>" +
+        '<span class="ev-reason"></span><span class="by"></span>' +
+        '<button type="button" class="ev-del"></button>';
+      li.querySelector(".ev-stage").textContent = stageText(it.stage);
+      li.querySelector(".ev-dz").textContent = (list.dataset.dz || "Distracted ×{n}").replace("{n}", it.count);
+      li.querySelector(".ev-follow").textContent = it.followed === "yes" ? list.dataset.yes : list.dataset.no;
+      li.querySelector(".ev-reason").textContent = it.reason;
+      li.querySelector(".by").textContent = (it.by || "") + " · " + it.time;
+      li.querySelector(".ev-del").textContent = list.dataset.del || "Delete";
+      return li;
+    }
+    function done(ok) {
+      if (!ok) { state.textContent = state.dataset.failed; state.classList.add("err"); return false; }
+      state.classList.remove("err");
+      state.textContent = state.dataset.saved;
+      setTimeout(() => { if (state.textContent === state.dataset.saved) state.textContent = ""; }, 1600);
+      return true;
+    }
+    // one tap = one distraction, recorded under the chosen part; the answer lists every record of the child
+    async function bump(k, d) {
+      if (busy) return;
+      busy = true;
+      evForm.classList.add("dz-busy");
+      const { j } = await api("/event/bump", { student_id: parseInt(document.body.dataset.student, 10), stage: stageSel.value, followed: k, d });
+      busy = false;
+      evForm.classList.remove("dz-busy");
+      if (!done(!!j.ok)) return;
+      const list = listEl();
+      [...list.querySelectorAll("li")].filter((li) => li.dataset.followed).forEach((li) => li.remove());
+      const first = list.firstChild;
+      (j.items || []).forEach((it) => list.insertBefore(addLi(list, it), first));
+      paintDzTotal();
+      const typed = note.value;
+      load();
+      if (typed.trim() !== here.reason && here.yes + here.no > 0) { note.value = typed; save({ yes: here.yes, no: here.no }); }  // a note typed before the tap
     }
     function recorded(stage) {  // newest first in the list
       const lis = [...listEl().querySelectorAll("li")].filter((li) => li.dataset.followed && li.dataset.stage === stage);
@@ -396,14 +479,15 @@ window.__liveStruct0 = window.__liveStruct(document);
       return { yes: sum("yes"), no: sum("no"), reason: (lis.find((li) => li.dataset.reason) || { dataset: {} }).dataset.reason || "" };
     }
     function load() {
-      cur = recorded(stageSel.value);
-      note.value = cur.reason; note.defaultValue = note.value;
+      here = recorded(stageSel.value);
+      cur = totals();
+      note.value = here.reason; note.defaultValue = note.value;
       paint();
     }
     load();
     stageSel.addEventListener("change", load);
     document.addEventListener("live:updated", () => { if (!dirty()) load(); });
-    // one tap = one distraction of that kind, saved at once (the two kinds cannot be entered together)
+    // the note of the chosen part, saved with that part's two counts
     async function save(next) {
       if (busy) return;
       busy = true;
@@ -412,30 +496,10 @@ window.__liveStruct0 = window.__liveStruct(document);
       const { j } = await api("/event/set", { student_id: parseInt(document.body.dataset.student, 10), stage, yes: next.yes, no: next.no, reason: note.value });
       busy = false;
       evForm.classList.remove("dz-busy");
-      if (!j.ok) { state.textContent = state.dataset.failed; state.classList.add("err"); return; }
-      state.classList.remove("err");
-      state.textContent = state.dataset.saved;
-      setTimeout(() => { if (state.textContent === state.dataset.saved) state.textContent = ""; }, 1600);
+      if (!done(!!j.ok)) return;
       const list = listEl();
       [...list.querySelectorAll("li")].filter((li) => li.dataset.followed && li.dataset.stage === stage).forEach((li) => li.remove());
-      (j.items || []).slice().reverse().forEach((it) => {
-        const li = document.createElement("li");
-        li.dataset.id = it.id; li.dataset.count = it.count; li.dataset.points = it.points;
-        li.dataset.stage = it.stage; li.dataset.followed = it.followed; li.dataset.reason = it.reason || "";
-        li.innerHTML =
-          '<span class="ev-stage"></span><span class="ev-dz"></span>' +
-          '<span class="ev-follow ev-follow-' + (it.followed === "yes" ? "yes" : "no") + '"></span>' +
-          '<span class="ev-points">−' + parseInt(it.points, 10) + "</span>" +
-          '<span class="ev-reason"></span><span class="by"></span>' +
-          '<button type="button" class="ev-del"></button>';
-        li.querySelector(".ev-stage").textContent = stageSel.options[stageSel.selectedIndex].text;
-        li.querySelector(".ev-dz").textContent = (list.dataset.dz || "Distracted ×{n}").replace("{n}", it.count);
-        li.querySelector(".ev-follow").textContent = it.followed === "yes" ? list.dataset.yes : list.dataset.no;
-        li.querySelector(".ev-reason").textContent = it.reason;
-        li.querySelector(".by").textContent = (it.by || "") + " · " + it.time;
-        li.querySelector(".ev-del").textContent = list.dataset.del || "Delete";
-        list.prepend(li);
-      });
+      (j.items || []).slice().reverse().forEach((it) => list.prepend(addLi(list, it)));
       paintDzTotal();
       load();
     }
@@ -443,11 +507,10 @@ window.__liveStruct0 = window.__liveStruct(document);
       const b = ev.target.closest(".dz-add, .dz-undo");
       if (!b || busy) return;
       const k = b.dataset.for, d = b.classList.contains("dz-add") ? 1 : -1;
-      const next = { yes: cur.yes, no: cur.no };
-      next[k] = Math.max(0, Math.min(99, next[k] + d));
-      if (next[k] !== cur[k]) save(next);
+      if (d === 1 || cur[k] > 0) bump(k, d);
     });
-    note.addEventListener("change", () => { if (cur.yes + cur.no > 0 && note.value.trim() !== cur.reason) save({ yes: cur.yes, no: cur.no }); });
+    // the note belongs to the chosen part: saved with that part's own record
+    note.addEventListener("change", () => { if (here.yes + here.no > 0 && note.value.trim() !== here.reason) save({ yes: here.yes, no: here.no }); });
     evForm.addEventListener("submit", (ev) => ev.preventDefault());
     // delete a record (two taps); works for any record in the list, also after a live redraw
     document.addEventListener("click", async (ev) => {
@@ -601,6 +664,31 @@ window.__liveStruct0 = window.__liveStruct(document);
         return;
       }
 
+      // distraction during a team part: one tap adds or takes back one, saved at once (Classroom Skills)
+      const dzb = ev.target.closest(".dzl-btn");
+      if (dzb) {
+        const line = dzb.closest(".dzl"), card = dzb.closest(".obs-card");
+        if (line.dataset.busy) return;
+        const cnt = (k) => line.querySelector('[data-count="' + k + '"]');
+        const show = (v) => {
+          ["yes", "no"].forEach((k) => {
+            cnt(k).textContent = v[k];
+            line.querySelector('.dz-undo[data-for="' + k + '"]').disabled = v[k] === 0;
+          });
+        };
+        const before = { yes: parseInt(cnt("yes").textContent, 10) || 0, no: parseInt(cnt("no").textContent, 10) || 0 };
+        const next = Object.assign({}, before);
+        next[dzb.dataset.for] = Math.max(0, next[dzb.dataset.for] + parseInt(dzb.dataset.d, 10));
+        line.dataset.busy = "1";
+        show(next);
+        // the counters are the child's total for the whole session; the tap is recorded under this part
+        const { j } = await api("/event/bump", { student_id: parseInt(line.dataset.student, 10), stage: line.dataset.stage, followed: dzb.dataset.for, d: parseInt(dzb.dataset.d, 10) });
+        delete line.dataset.busy;
+        show(j.ok && j.totals ? j.totals : before);
+        flashInd(card, !!j.ok);
+        return;
+      }
+
       const sp = ev.target.closest(".sep-pill");
       if (sp) {
         const card = sp.closest(".single-card");
@@ -695,21 +783,44 @@ window.__liveStruct0 = window.__liveStruct(document);
 
   const batchBtn = document.getElementById("batch-archive");
   if (batchBtn) {
-    batchBtn.addEventListener("click", async () => {
+    // The archive runs on the server by itself; this page only starts it and then follows its progress,
+    // so a long session cannot time out and leaving or reloading the page does not stop it.
+    const url = "/report/batch/" + batchBtn.dataset.session;
+    const getJson = async (u, opt) => {
+      try { const r = await fetch(u, opt); let j = {}; try { j = await r.json(); } catch (e) { /* ignore */ } return { r, j }; }
+      catch (e) { return { r: { status: "network" }, j: {} }; }
+    };
+    const busy = (j) => {
       batchBtn.disabled = true;
-      batchBtn.textContent = batchBtn.dataset.busy;
-      const r = await fetch("/report/batch/" + batchBtn.dataset.session, { method: "POST" });
-      let j = {};
-      try { j = await r.json(); } catch (e) { /* ignore */ }
-      batchBtn.disabled = false;
-      batchBtn.textContent = batchBtn.dataset.label;
-      if (j.ok) {
+      batchBtn.textContent = batchBtn.dataset.busy + (j && j.total ? " " + (j.done || 0) + " / " + j.total : "");
+    };
+    const idle = () => { batchBtn.disabled = false; batchBtn.textContent = batchBtn.dataset.label; };
+    let misses = 0;
+    const follow = async (announce) => {
+      const { j } = await getJson(url + "/status");
+      if (!j.ok) {  // a hiccup on the way: the archive itself keeps going, so keep asking
+        if (++misses > 40) { idle(); return; }
+        setTimeout(() => follow(announce), 4000);
+        return;
+      }
+      misses = 0;
+      if (j.state === "running") { busy(j); setTimeout(() => follow(true), 3000); return; }
+      idle();
+      if (!announce) return;
+      if (j.state === "done") {
         alert("PDF x" + j.pdf_count + (j.skipped ? " (skipped " + j.skipped + ")" : "") + " + " + j.csv_name);
         location.reload();
-      } else {
-        alert("Archive failed: " + (j.error || r.status));
+      } else if (j.state === "failed") {
+        alert("Archive failed: " + (j.error || ""));
       }
+    };
+    batchBtn.addEventListener("click", async () => {
+      busy();
+      const { r, j } = await getJson(url, { method: "POST" });
+      if (j.ok) follow(true);
+      else { idle(); alert("Archive failed: " + (j.error || r.status)); }
     });
+    follow(false);  // an archive that is already running shows its progress when the page opens
   }
 
   /* ---------- report page: comparison cohort selector ---------- */
@@ -744,6 +855,92 @@ window.__liveStruct0 = window.__liveStruct(document);
   if (document.body.dataset.page === "student" && location.hash) {
     const sec = document.querySelector('.code-section[data-code="' + location.hash.slice(1) + '"]');
     if (sec) setTimeout(() => sec.scrollIntoView({ block: "start" }), 60);
+  }
+
+  /* ---------- student page: finish this child before leaving ----------
+     Once something is recorded for the child, every task needs a score and every task below full marks
+     needs a comment. Leaving earlier needs the admin code (the server keeps the same rule, app/leave.py). */
+
+  const leaveModal = document.getElementById("leave-modal");
+  if (document.body.dataset.page === "student" && document.body.dataset.leaveLock && leaveModal) {
+    const list = document.getElementById("leave-list"), form = document.getElementById("leave-code-form");
+    const err = document.getElementById("leave-err");
+    let pending = null, freed = false;
+    const owed = () => {
+      const out = []; let started = false;
+      document.querySelectorAll(".record-main .qcard").forEach((card) => {
+        const s = cardState(card), note = (s.note || "").trim();
+        const status = s.status || card.dataset.status || "";
+        let acad = s.academic;
+        const cs = card.querySelector(".count-score");
+        if ((acad === null || acad === undefined) && cs && cs.dataset.score !== "" && cs.dataset.score !== undefined) acad = parseInt(cs.dataset.score, 10);
+        if (status || note) started = true;
+        if (!status && !note) out.push([card.dataset.code, "score"]);
+        else if (!note && !(status === "scored" && acad === 2)) out.push([card.dataset.code, "note"]);
+      });
+      return started ? out : [];
+    };
+    const open = (items, href) => {
+      pending = href || null;
+      list.innerHTML = "";
+      items.forEach(([code, kind]) => {
+        const li = document.createElement("li"), b = document.createElement("button");
+        b.type = "button"; b.className = "leave-item"; b.dataset.code = code;
+        b.innerHTML = "<b></b> <span></span>";
+        b.firstChild.textContent = code; b.lastChild.textContent = leaveModal.dataset[kind];
+        b.classList.add("leave-" + kind);
+        li.appendChild(b); list.appendChild(li);
+      });
+      err.textContent = ""; form.code.value = "";
+      leaveModal.hidden = false;
+    };
+    const close = () => { leaveModal.hidden = true; pending = null; };
+    document.addEventListener("click", (ev) => {
+      if (freed) return;
+      const a = ev.target.closest("a[href]");
+      if (!a || a.target === "_blank") return;
+      const href = a.getAttribute("href") || "";
+      if (href.startsWith("#") || href.startsWith("/lang/") || href.startsWith("/impersonate/") || href.startsWith("javascript:")) return;  // an admin can always switch back
+      ev.preventDefault(); ev.stopPropagation();
+      const go = a.href;
+      // what was just typed or tapped reaches the server first: the server checks the same rule on the next page
+      flushSaves().then(() => {
+        const items = owed();
+        if (items.length) open(items, go); else { freed = true; location.href = go; }
+      });
+    }, true);
+    leaveModal.addEventListener("click", (ev) => {
+      const it = ev.target.closest(".leave-item");
+      if (it || ev.target.closest(".leave-back") || ev.target === leaveModal) {
+        close();
+        if (it) {
+          const sec = document.querySelector('.code-section[data-code="' + it.dataset.code + '"]');
+          if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+          const ta = sec && it.classList.contains("leave-note") ? sec.querySelector(".note-ta") : null;
+          if (ta) setTimeout(() => ta.focus({ preventScroll: true }), 350);
+        }
+      }
+    });
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      err.textContent = "";
+      const { status, j } = await api("/leave/unlock", { student_id: parseInt(document.body.dataset.student, 10), code: form.code.value });
+      if (j && j.ok) {
+        freed = true;
+        const go = pending;
+        leaveModal.hidden = true;
+        if (go) location.href = go;
+        return;
+      }
+      err.textContent = status === 403 && j && j.error === "bad_code" ? (j.unset ? leaveModal.dataset.unset : leaveModal.dataset.bad) : leaveModal.dataset.failed;
+      form.code.select();
+    });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !leaveModal.hidden) close(); });
+    if (new URLSearchParams(location.search).get("stay")) {  // sent back here by the server
+      history.replaceState(null, "", location.pathname + location.hash);
+      const items = owed();
+      if (items.length) open(items, null);
+    }
   }
 
   /* ---------- roster drawer (student page, narrow screens) ---------- */
@@ -790,6 +987,43 @@ window.__liveStruct0 = window.__liveStruct(document);
       print.textContent = v.trim() ? v : print.dataset.auto || "";
     }
     return true;
+  }
+
+  /* ---------- report: parent wording of the teachers' notes (AI) ---------- */
+  const ainBar = document.getElementById("ain-bar");
+  if (ainBar) {
+    const msg = document.getElementById("ain-msg"), gen = document.getElementById("ain-gen");
+    const write = async (keys, btn) => {
+      if (btn) btn.disabled = true;
+      msg.textContent = ainBar.dataset.working; msg.classList.remove("err");
+      const body = { student_id: studentId() };
+      if (keys) body.keys = keys;
+      const { j } = await api("/ainotes/generate", body);
+      if (j && j.ok) { location.reload(); return; }
+      msg.textContent = ainBar.dataset.failed + (j && j.error ? " (" + j.error + ")" : ""); msg.classList.add("err");
+      if (btn) btn.disabled = false;
+    };
+    if (gen) gen.addEventListener("click", () => write(null, gen));
+    document.addEventListener("click", (ev) => {
+      const redo = ev.target.closest(".ain-redo");
+      if (redo) { write([redo.closest(".ain").dataset.key], redo); return; }
+      const ed = ev.target.closest(".ain-edit");
+      if (!ed) return;
+      const box = ed.closest(".ain"), span = box.querySelector(".ain-text");
+      if (box.querySelector("textarea")) return;
+      const ta = document.createElement("textarea"), ok = document.createElement("button"), no = document.createElement("button");
+      ta.className = "ain-ta"; ta.rows = 2;
+      ta.value = box.classList.contains("ain-ok") && !span.classList.contains("muted") ? span.textContent : "";
+      ok.type = no.type = "button"; ok.className = "btn btn-sm"; no.className = "btn btn-ghost btn-sm";
+      ok.textContent = I18N.ainSave || "Save"; no.textContent = I18N.ainCancel || "Cancel";
+      span.hidden = true; box.append(ta, ok, no); ta.focus();
+      no.addEventListener("click", () => { ta.remove(); ok.remove(); no.remove(); span.hidden = false; });
+      ok.addEventListener("click", async () => {
+        ok.disabled = true;
+        const { j } = await api("/ainotes/save", { student_id: studentId(), key: box.dataset.key, lang: ainBar.dataset.rlang, text: ta.value });
+        if (j && j.ok) location.reload(); else { ok.disabled = false; msg.textContent = ainBar.dataset.failed; msg.classList.add("err"); }
+      });
+    });
   }
 
   const aiBtn = document.getElementById("summary-ai");
@@ -860,6 +1094,16 @@ window.__liveStruct0 = window.__liveStruct(document);
         li.appendChild(document.createTextNode(" "));
         li.appendChild(span);
         list.prepend(li);
+      }
+      if (j.ok) {
+        // save the new PDF straight to this device
+        const dl = document.createElement("a");
+        dl.href = "/report/pdf/" + j.id + "?dl=1";
+        dl.download = j.filename;
+        dl.style.display = "none";
+        document.body.appendChild(dl);
+        dl.click();
+        dl.remove();
       } else if (!j.ok) {
         alert((list ? list.dataset.failed : "PDF failed: ") + (j.error || r.status));
       }
@@ -929,12 +1173,18 @@ window.__liveStruct0 = window.__liveStruct(document);
       document.querySelectorAll(".gb-col[data-group]").forEach((c) => {
         const cnt = c.querySelector(".gb-count");
         if (cnt) cnt.textContent = c.querySelectorAll(".gb-chip").length;
-        // which grade the group holds (a group should hold one grade only)
+        // which grades the group holds (a group may hold several: each child gets the task cards of their own grade)
         const tag = c.querySelector(".gb-grade");
         if (tag) {
           const grades = [...new Set([...c.querySelectorAll(".gb-chip .lv-badge")].map((b) => b.textContent.trim()))];
-          tag.className = "gb-grade" + (grades.length === 1 ? " lv-badge lv-" + grades[0] : grades.length > 1 ? " gb-grade-mixed" : "");
-          tag.textContent = grades.length === 1 ? grades[0] : grades.length > 1 ? tag.dataset.mixed + " " + grades.join(" + ") : "";
+          tag.className = "gb-grade";
+          tag.textContent = "";
+          grades.sort().forEach((g) => {
+            const b = document.createElement("span");
+            b.className = "lv-badge lv-" + g;
+            b.textContent = g;
+            tag.appendChild(b);
+          });
         }
       });
     }
@@ -1045,13 +1295,14 @@ window.__liveStruct0 = window.__liveStruct(document);
       const tsel = c.querySelector(".gb-teacher");
       const name = c.querySelector(".gb-col-name");
       const kids = [...c.querySelectorAll(".gb-chip")].map((k) => k.dataset.student + (k.querySelector(".lv-badge") || {}).textContent).sort();
-      return c.dataset.group + ":" + (tsel ? tsel.value : "") + ":" + (name ? name.firstChild.textContent.trim() : "") + ":" + kids.join(",");
+      const gn = c.querySelector(".grp-name");
+      return c.dataset.group + ":" + (tsel ? tsel.value : "") + ":" + (gn ? gn.dataset.name : name ? name.firstChild.textContent.trim() : "") + ":" + kids.join(",");
     }).join("|");
     document.addEventListener("live:doc", (e) => {
       const nb = e.detail.doc.querySelector(".gb-board");
       if (!nb || boardSig(nb) === boardSig(gbBoard)) return;
       const a = document.activeElement;
-      if (drag || sel || moving > 0 || (a && a.matches("select") && gbBoard.contains(a))) {
+      if (drag || sel || moving > 0 || (a && a.matches("select, .grp-edit") && gbBoard.contains(a))) {
         if (window.__liveRefresh) window.__liveRefresh(1500);
         return;
       }
@@ -1175,6 +1426,57 @@ window.__liveStruct0 = window.__liveStruct(document);
     });
     sel.style.outline = j.ok ? "2px solid #2e7d32" : "2px solid #b3261e";
     setTimeout(() => (sel.style.outline = ""), 900);
+    if (j.ok && j.name) showGroupName(sel.dataset.group, j.name);
+  });
+
+  // A group's name everywhere on the page: its heading and the group pickers in the student table.
+  function showGroupName(gid, name) {
+    document.querySelectorAll('.grp-name[data-group="' + gid + '"]').forEach((el) => {
+      el.dataset.name = name;
+      if (!el.querySelector("input")) el.textContent = name;
+    });
+    document.querySelectorAll('select.student-group option[value="' + gid + '"]').forEach((o) => (o.textContent = name));
+  }
+
+  // Tap a group's name to change it: Enter or tapping elsewhere saves, Esc puts the old name back.
+  function editGroupName(el) {
+    if (el.querySelector("input")) return;
+    const old = el.dataset.name;
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "grp-edit";
+    inp.maxLength = 80;
+    inp.value = old;
+    el.textContent = "";
+    el.appendChild(inp);
+    inp.focus();
+    inp.select();
+    let done = false;
+    const finish = async (save) => {
+      if (done) return;
+      done = true;
+      const name = inp.value.replace(/\s+/g, " ").trim();
+      el.textContent = old;
+      if (!save || !name || name === old) return;
+      const { j } = await api("/group/rename", { group_id: parseInt(el.dataset.group, 10), name });
+      if (j.ok) showGroupName(el.dataset.group, j.name);
+      else if (j.error === "taken") alert(I18N.grpTaken || "Name already used");
+      el.style.outline = j.ok ? "2px solid #2e7d32" : "2px solid #b3261e";
+      setTimeout(() => (el.style.outline = ""), 900);
+    };
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    });
+    inp.addEventListener("blur", () => finish(true));
+    ["click", "pointerdown", "mousedown", "touchstart"].forEach((t) => inp.addEventListener(t, (e) => e.stopPropagation()));
+  }
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest && e.target.closest(".grp-name");
+    if (el && e.target === el) editGroupName(el);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.classList && e.target.classList.contains("grp-name")) { e.preventDefault(); editGroupName(e.target); }
   });
 })();
 

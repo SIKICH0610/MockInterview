@@ -20,8 +20,18 @@
   </form>
 </div>
 
+<div class="card" id="leave-code">
+  <div class="card-head"><span class="sec-num">02</span> {{ t('leave.admin_head') }}</div>
+  <p class="muted small">{{ t('leave.admin_tip') }}</p>
+  <form class="inline-form" method="post" action="/admin/leave-code" autocomplete="off">
+    <label>{{ t('leave.admin_label') }} <input type="text" name="code" value="{{ leave_code }}" maxlength="64" autocomplete="off"></label>
+    <button class="btn" type="submit">{{ t('btn.save') }}</button>
+    {% if not leave_code %}<span class="muted small">{{ t('leave.admin_none') }}</span>{% endif %}
+  </form>
+</div>
+
 <div class="card">
-  <div class="card-head"><span class="sec-num">02</span> {{ t('admin.all_teachers') }}</div>
+  <div class="card-head"><span class="sec-num">03</span> {{ t('admin.all_teachers') }}</div>
   <p class="muted small te-perm-note">{% if i_am_owner %}{{ t('teachers.perm_note_owner') }}{% else %}{{ t('teachers.perm_note_admin').format(owner=(teachers | selectattr('is_owner') | map(attribute='name') | first) or 'Admin') }}{% endif %}</p>
   {% if teachers %}
   <table class="table te-table">

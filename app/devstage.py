@@ -37,6 +37,22 @@ STAGES = [
     ("K", 2, 2, "Kindergarten (beyond the PTKLF)", "K（超出 PTKLF 范围）"),
 ]
 STAGE_INDEX = {s[0]: s for s in STAGES}
+
+
+def ladder_states(top, hi_part, n):
+    """State of each of the n levels. `top` is the highest level shown in full (-1: none), `hi_part` the highest
+    level partly shown (-1: none). A level reached or partly shown means every earlier level counts as reached:
+    "top" the highest reached, "on" the earlier ones, "part" the partly shown level above them, "" not seen."""
+    reached = max(top, hi_part - 1)
+    out = []
+    for i in range(n):
+        if i <= reached:
+            out.append("top" if i == reached else "on")
+        elif i == hi_part:
+            out.append("part")
+        else:
+            out.append("")
+    return out
 LEVEL_BAND = {"TK": 1, "K": 2}  # the band of the child's own class, marked on each row
 
 # key -> (code shown beside the name, English, 中文); the order here is the order on the report
@@ -148,10 +164,22 @@ def build(rows, zh=False, level=""):
             if it["state"] == "part":
                 part.update(range(STAGE_INDEX[it["st"]][1], hi(it) + 1))
         ladder = None
+        hi_part = max(part) if part else -1
+        states = ladder_states(top, hi_part, len(BANDS))
         if staged:
             ladder = [{"code": b[0], "name": b[2] if zh else b[1], "age": b[4] if zh else b[3], "child": i == mine,
-                       "state": "top" if i == top else "on" if i < top else "part" if i in part else ""}
+                       "state": states[i]}
                       for i, b in enumerate(BANDS)]
+        # the wording beside the ladder says the same as its boxes: the highest level reached, then what is partly shown
+        reached = max(top, hi_part - 1)
+        if reached < 0:
+            top_text = ""
+        elif reached == top:
+            top_text = STAGE_INDEX[best_band["st"]][4 if zh else 3]
+        else:
+            top_text = STAGE_INDEX[BANDS[reached][0]][4 if zh else 3]
+        if top_text and hi_part > reached:
+            top_text += (f"；{BANDS[hi_part][2]} 部分表现" if zh else f"; {BANDS[hi_part][1]} partly shown")
         best = max((it for it in items if it["state"] == "full" and it["next"]), key=lambda it: hi(it) if it["st"] else -1, default=None)
         if best is None:  # nothing fully shown: the next step of what was partly shown
             best = next((it for it in items if it["state"] == "part" and it["next"]), None)
@@ -161,7 +189,7 @@ def build(rows, zh=False, level=""):
                 refs.append(it["ref"])
         out.append({
             "key": key, "code": code, "name": zh_name if zh else en, "ladder": ladder,
-            "top": (STAGE_INDEX[best_band["st"]][4 if zh else 3]) if best_band else "",
+            "top": top_text,
             "items": items, "next": best["next"] if best else "", "refs": refs,
             "single": len({it["task"] for it in items}) == 1,
         })

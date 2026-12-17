@@ -138,14 +138,14 @@ def _user_content(facts, existing_draft):
     return content
 
 
-def _complete_anthropic(key, system, user):
+def _complete_anthropic(key, system, user, max_tokens=None):
     import anthropic
 
     client = anthropic.Anthropic(api_key=key)
     try:
         response = client.messages.create(
             model=ANTHROPIC_MODEL,
-            max_tokens=4096,
+            max_tokens=max_tokens or 4096,
             system=system,
             messages=[{"role": "user", "content": user}],
         )
@@ -163,7 +163,7 @@ def _complete_anthropic(key, system, user):
     return (True, text) if text else (False, "empty")
 
 
-def _complete_openai(key, system, user, temperature=None):
+def _complete_openai(key, system, user, temperature=None, max_tokens=None):
     import openai
 
     client = openai.OpenAI(api_key=key)
@@ -171,7 +171,7 @@ def _complete_openai(key, system, user, temperature=None):
     try:
         response = client.chat.completions.create(
             model=OPENAI_MODEL,
-            max_tokens=1024,
+            max_tokens=max_tokens or 1024,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -194,14 +194,86 @@ def _complete_openai(key, system, user, temperature=None):
     return (True, text) if text else (False, "empty")
 
 
-def _complete(system, user, openai_temperature=None):
+def _complete(system, user, openai_temperature=None, max_tokens=None):
     """Returns (ok, text_or_error_code) from whichever provider is configured."""
     provider, key = _provider()
     if provider is None:
         return False, "not_configured"
     if provider == "anthropic":
-        return _complete_anthropic(key, system, user)
-    return _complete_openai(key, system, user, openai_temperature)
+        return _complete_anthropic(key, system, user, max_tokens)
+    return _complete_openai(key, system, user, openai_temperature, max_tokens)
+
+
+# ---------- teachers' short notes rewritten for parents (app/ainotes.py) ----------
+
+NOTES_PROMPT = (
+    "You polish short notes that teachers wrote during a mock school interview of a young child, so that "
+    "a parent can read them. You get a JSON list; each entry has an id, a context line (what the task or "
+    "activity was and the recorded result) and the teacher's note.\n"
+    "For every entry write ONE plain sentence (two at most) in English and the same in Simplified Chinese.\n"
+    "Rules:\n"
+    "1. Say only what the note says. Add nothing: no praise, advice, reasons or details that are not in it. "
+    "The context is there to help you understand the note; do not repeat it.\n"
+    "2. Keep the teacher's degree of certainty: 'maybe', 'a little', 'sometimes' must stay.\n"
+    "3. Call the child CHILD, exactly like that, in both languages. No pronouns for the child at all: not he, "
+    "she, him, her, his, they, them, their, 他, 她. Write 'independently' or 'without help' instead of "
+    "'on his/her own'; rephrase instead of using a possessive.\n"
+    "4. Parents must not learn the test content. Never name the materials, pictures, objects, story characters, "
+    "letters, sounds, words, numbers or answers of a task, even when the note or the context names them. "
+    "Replace them with a general description of the skill: 'the items', 'the pattern', 'two similar letter "
+    "sounds', 'most of the letters', 'the objects'. The kind of skill may be named (letters, letter sounds, "
+    "words, counting, a pattern, shapes); the particular ones may not, and neither may a number taken from the "
+    "task ('counted to 12' becomes 'counted'). Drop a detail that cannot be said without the content.\n"
+    "5. Complete sentences, correct grammar, warm and factual. Past tense in English. In Chinese write "
+    "natural parent-facing wording (a pattern is 规律; guidance is 引导; a reminder is 提醒).\n"
+    "6. If you cannot tell what the note means, or it could mean opposite things (for example it only lists "
+    "letters or words without saying whether they were right, or it is a single word), do not guess: set "
+    "\"unclear\" to true and leave both texts empty. Never write a sentence from the recorded result alone: "
+    "if the note itself says nothing you can use, it is unclear.\n"
+    "Examples (note -> English):\n"
+    "- 'Shared the cakes fairly on her own; answered in a whisper.' -> 'CHILD shared the items fairly without "
+    "help and answered in a whisper.'\n"
+    "- 'Mixed up /b/ and /d/; corrected one after a model.' -> 'CHILD mixed up two similar letter sounds and "
+    "corrected one after being shown.'\n"
+    "- 'Explain well, said more waves, can count herself as the first step' -> 'CHILD explained the strategy "
+    "well and began by counting independently.'\n"
+    "- 'can explain but maybe dont know some words' -> 'CHILD was able to explain the answer, though CHILD may "
+    "not know some of the words yet.'\n"
+    "- 'counted to 12 then guessed, needed help to compare' -> 'CHILD counted first and then guessed, and "
+    "needed help to compare.'\n"
+    "- 'Named 5 letters, missed q' -> 'CHILD named most of the letters and missed one.'\n"
+    "- 'R and b' -> unclear.   - 'pull' -> unclear.   - 'trip and cake' -> unclear.\n"
+    "Answer with JSON only, no other text, in this shape:\n"
+    '{"items": [{"id": "n1", "en": "...", "zh": "...", "unclear": false}]}'
+)
+
+
+def rewrite_notes(items):
+    """items: [{"id", "context", "note"}] -> (True, {id: {"en", "zh", "unclear"}}) or (False, error code).
+    One call for all the notes of a child."""
+    import json
+
+    if not items:
+        return True, {}
+    ok, text = _complete(NOTES_PROMPT, json.dumps(items, ensure_ascii=False), openai_temperature=0.2,
+                         max_tokens=min(8000, 600 + 260 * len(items)))
+    if not ok:
+        return False, text
+    m = re.search(r"\{.*\}", text, re.S)  # the model may wrap the JSON in a code fence
+    try:
+        data = json.loads(m.group(0)) if m else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return False, "bad_answer"
+    out = {}
+    for it in data["items"]:
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        en, zh = str(it.get("en") or "").strip(), str(it.get("zh") or "").strip()
+        unclear = bool(it.get("unclear")) or not (en and zh)
+        out[str(it["id"])] = {"en": "" if unclear else en, "zh": "" if unclear else zh, "unclear": unclear}
+    return True, out
 
 
 MAX_WORDS = 175  # the prompt asks for <= 170; models overshoot, so enforce it here

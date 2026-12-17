@@ -21,7 +21,9 @@ from ..models import (
 from ..seed import STAGES
 from ..templating import templates
 
-router = APIRouter(prefix="/wb")
+from .. import leave
+
+router = APIRouter(prefix="/wb", dependencies=[Depends(leave.guard)])
 
 
 def _paper_id_for(db, s):
@@ -88,10 +90,15 @@ def _allowed_groups(db, session_id, teacher):
     return [g for g in groups if teacher and g.teacher_id == teacher.id]
 
 
+def _here(students):
+    """The children who came: an admin can mark a child "did not attend", and teachers then do not score them."""
+    return [st for st in students if not st.absent]
+
+
 def _grouping_ready(db, s):
     """Scoring opens only after every student is grouped and has a level
     that exists in the session's paper."""
-    students = db.query(Student).filter_by(session_id=s.id).all()
+    students = [st for st in db.query(Student).filter_by(session_id=s.id).all() if not st.absent]  # absent children do not hold scoring up
     if not students:
         return False
     if not db.query(Group).filter_by(session_id=s.id).count():
@@ -171,7 +178,7 @@ def stage_mode(
             group = cand
     if group is None and groups:
         group = next((g for g in groups if g.teacher_id == teacher.id), groups[0])
-    students = sorted(group.students, key=lambda x: (x.level, x.name)) if group else []
+    students = sorted(_here(group.students), key=lambda x: (x.level, x.name)) if group else []
 
     ids = [st.id for st in students]
     obs_rows = []
@@ -191,6 +198,13 @@ def stage_mode(
             obs_by_student.setdefault(o.student_id, []).append(o)
 
     from ..stage_defs import paper_dims, paper_prompts
+
+    # distraction counters, per child: {(student, "yes" | "no"): times}. One shared total for the whole
+    # session: what was tapped in an earlier part is already counted when the next part opens.
+    dz_counts = {}
+    if ids:
+        for ev in db.query(Event).filter(Event.student_id.in_(ids), Event.followed.in_(("yes", "no"))).all():
+            dz_counts[(ev.student_id, ev.followed)] = dz_counts.get((ev.student_id, ev.followed), 0) + (ev.count or 1)
 
     pid = _paper_id_for(db, s)
     teacher_names = {t.id: t.name for t in db.query(Teacher).all()}
@@ -212,6 +226,7 @@ def stage_mode(
             "stage_kind": stage_kind,
             "obs_by_student": obs_by_student,
             "dimvals": dimvals,
+            "dz_counts": dz_counts,
             "stage_dims": paper_dims(db, pid).get(stage, []),
             "prompts": paper_prompts(db, pid, stage) if stage_kind == "prompts" else [],
             "material": db.query(StageMaterial).filter_by(paper_id=pid, stage=stage).first(),
@@ -403,10 +418,12 @@ def student_list(request: Request, session_id: int, db: Session = Depends(get_db
         return RedirectResponse("/wb?msg=not_assigned", status_code=303)
     if not _grouping_ready(db, s):
         return _gate_redirect(session_id, teacher)
-    others = []
+    others, absent = [], []
     if teacher.role == "admin":
         # an admin's own group(s) first; everyone else's children are kept behind "other teachers' students"
         everyone = db.query(Student).filter_by(session_id=session_id).order_by(Student.level, Student.name).all()
+        absent = [st for st in everyone if st.absent]
+        everyone = _here(everyone)
         mine = {g.id for g in _allowed_groups(db, session_id, teacher) if g.teacher_id == teacher.id}
         if mine:
             students = [st for st in everyone if st.group_id in mine]
@@ -416,8 +433,9 @@ def student_list(request: Request, session_id: int, db: Session = Depends(get_db
             students = everyone
     else:
         allowed = _allowed_groups(db, session_id, teacher)
+        absent = sorted((st for g in allowed for st in g.students if st.absent), key=lambda x: (x.level, x.name))
         students = sorted(
-            [st for g in allowed for st in g.students], key=lambda x: (x.level, x.name)
+            [st for g in allowed for st in _here(g.students)], key=lambda x: (x.level, x.name)
         )
     _, codes, _ = _paper_questions(db, _paper_id_for(db, s))
     records = _records_map(db, [st.id for st in students + others])
@@ -433,6 +451,7 @@ def student_list(request: Request, session_id: int, db: Session = Depends(get_db
             "teacher": teacher,
             "students": students,
             "others": others,
+            "absent": absent,
             "teacher_names": {x.id: x.name for x in db.query(Teacher).all()},
             "progress": progress,
             "total": len(codes),
@@ -455,7 +474,7 @@ def review_mode(request: Request, session_id: int, view: str = "", db: Session =
     allowed = _allowed_groups(db, session_id, teacher)
     counts = None  # admins who also teach a group: (mine, everyone) for the "My group / Everyone" switch
     if teacher.role == "admin":
-        students = db.query(Student).filter_by(session_id=session_id).all()
+        students = _here(db.query(Student).filter_by(session_id=session_id).all())
         mine = [g for g in allowed if g.teacher_id == teacher.id]
         if mine:
             mine_ids = {g.id for g in mine}
@@ -464,7 +483,7 @@ def review_mode(request: Request, session_id: int, view: str = "", db: Session =
                 view, allowed = "mine", mine
                 students = [st for st in students if st.group_id in mine_ids]
     else:
-        students = [st for g in allowed for st in g.students]
+        students = [st for g in allowed for st in _here(g.students)]
     ids = [st.id for st in students]
     questions, codes, _ = _paper_questions(db, _paper_id_for(db, s))
     records = _records_map(db, ids)
@@ -568,15 +587,17 @@ def student_mode(request: Request, stid: int, db: Session = Depends(get_db)):
     s = st.session
     if not _grouping_ready(db, s):
         return _gate_redirect(s.id, teacher)
+    if st.absent:  # marked "did not attend": nothing to score
+        return RedirectResponse(f"/wb/list?session_id={s.id}", status_code=303)
     if teacher.role != "admin" and not (st.group and st.group.teacher_id == teacher.id):
         return RedirectResponse(f"/wb/list?session_id={s.id}", status_code=303)
     questions, codes, _ = _paper_questions(db, _paper_id_for(db, s))
     qs = questions.get(st.level, {})
 
     if teacher.role == "admin":
-        all_students = db.query(Student).filter_by(session_id=s.id).all()
+        all_students = _here(db.query(Student).filter_by(session_id=s.id).all())
     else:
-        all_students = [m for g in _allowed_groups(db, s.id, teacher) for m in g.students]
+        all_students = [m for g in _allowed_groups(db, s.id, teacher) for m in _here(g.students)]
     records = _records_map(db, [x.id for x in all_students])
     progress = {
         x.id: sum(1 for c in codes if (x.id, c) in records and records[(x.id, c)].status)
@@ -604,6 +625,7 @@ def student_mode(request: Request, stid: int, db: Session = Depends(get_db)):
         "wb_student.html",
         {
             "history": history,
+            "leave_lock": not leave.exempt(request, teacher) and not st.leave_ok,
             "s": s,
             "st": st,
             "teacher": teacher,

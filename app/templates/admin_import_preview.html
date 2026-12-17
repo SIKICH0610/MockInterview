@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}{{ t('imp.title') }} · {{ s.label }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <div class="kicker"><a href="/admin/sessions/{{ s.id }}">{{ t('nav.admin') | upper }} · {{ s.label | upper }}</a></div>
+    <h1>{{ t('imp.title') }} <span class="muted-h">{{ s.date }}</span></h1>
+  </div>
+</div>
+<p class="stage-hint">{{ t('imp.hint') }}</p>
+
+{% set todo = counts.new + counts.fill %}
+<div class="card">
+  <div class="imp-sum">
+    {% if counts.clash or rows | selectattr('sib') | list %}<div class="imp-box imp-clash"><b>{{ counts.clash }}</b><span>{{ t('imp.k_clash') }}</span></div>{% endif %}
+    <div class="imp-box imp-new"><b>{{ counts.new }}</b><span>{{ t('imp.k_new') }}</span></div>
+    <div class="imp-box imp-fill"><b>{{ counts.fill }}</b><span>{{ t('imp.k_fill') }}</span></div>
+    <div class="imp-box"><b>{{ counts.same + counts.repeat }}</b><span>{{ t('imp.k_same') }}</span></div>
+    <div class="imp-box"><b>{{ (crossed | length) + (errors | length) + unenrolled }}</b><span>{{ t('imp.k_out') }}</span></div>
+  </div>
+  {% if roster and (new_groups or unknown) %}
+  <div class="imp-notes">
+    {% if new_groups %}<div>{{ t('imp.new_groups').format(n=new_groups | length) }}: {{ new_groups | join('、') }}</div>{% endif %}
+    {% if unknown %}<div class="mail-warn">{{ t('msg.roster_unknown').format(names=unknown | join(', ')) }}</div>{% endif %}
+  </div>
+  {% endif %}
+  <div class="imp-actions">
+    <form method="post" action="/admin/sessions/{{ s.id }}/students/import">
+      <input type="hidden" name="payload" value="{{ payload }}">
+      <button class="btn" type="submit" {{ 'disabled' if not todo or counts.clash }}>{{ t('imp.confirm').format(n=counts.new, f=counts.fill) }}</button>
+    </form>
+    <form method="post" action="/admin/sessions/{{ s.id }}/students/preview" id="imp-again" hidden>
+      <input type="hidden" name="payload" value="{{ payload }}">
+    </form>
+    <a class="btn btn-ghost" href="/admin/sessions/{{ s.id }}">{{ t('imp.cancel') }}</a>
+    {% if counts.clash %}<span class="mail-warn">{{ t('imp.clash_need') }}</span>
+    {% elif not todo %}<span class="muted">{{ t('imp.nothing') }}</span>{% endif %}
+  </div>
+</div>
+
+{% set fill_names = {'parent_email': t('th.parent_email'), 'external_id': t('label.id'), 'grade': t('th.grade'),
+                     'course': t('th.course'), 'level': t('label.level'), 'group': t('th.group')} %}
+<div class="card">
+  <div class="card-head">{{ t('imp.rows') }} <span class="muted">({{ rows | length }})</span></div>
+  {% if rows %}
+  <table class="table imp-table">
+    <tr><th>{{ t('imp.th_what') }}</th><th>{{ t('label.name') }}</th><th>{{ t('label.id') }}</th><th>{{ t('label.level') }}</th>
+        <th>{{ t('th.parent_email') }}</th>{% if roster %}<th>{{ t('th.group') }}</th>{% endif %}</tr>
+    {% for r in rows %}
+    <tr class="imp-row imp-{{ r.kind }}">
+      <td>
+        <span class="imp-tag imp-tag-{{ r.kind }}">{{ t('imp.kind_' ~ r.kind) }}</span>
+        {% if r.clash or r.sib %}
+        <select class="imp-sib" data-idx="{{ r.idx }}">
+          {% if not r.sib %}<option value="">{{ t('imp.clash_pick') }}</option>{% endif %}
+          <option value="add" {{ 'selected' if r.sib == 'add' }}>{{ t('imp.clash_add') }}</option>
+          <option value="same" {{ 'selected' if r.sib == 'same' }}>{{ t('imp.clash_same') }}</option>
+        </select>
+        {% if r.clash %}<div class="small mail-warn">{{ t('imp.clash_with').format(names=r.clash | join('、')) }}</div>{% endif %}
+        {% endif %}
+        {% if r.kind == 'fill' %}<div class="small muted">{% for f in r.fill %}{{ fill_names[f] }}{{ '、' if not loop.last }}{% endfor %}</div>{% endif %}
+      </td>
+      <td>{{ r.name }}</td>
+      <td class="muted">{{ r.external_id }}</td>
+      <td>{% if r.level in levels %}<span class="lv-badge lv-{{ r.level }}">{{ r.level }}</span>{% else %}<span class="mail-warn">?</span>{% endif %}</td>
+      <td class="small {{ 'imp-add' if 'parent_email' in r.fill or (r.kind == 'new' and r.email) }}">{{ r.email or '—' }}</td>
+      {% if roster %}<td class="small">
+        {% if r.kind == 'new' or 'group' in r.fill %}<span class="imp-add">{{ r.group or '—' }}</span>
+        {% elif r.has_group %}<span class="muted">{{ t('imp.keeps').format(g=r.has_group) }}</span>{% else %}—{% endif %}
+      </td>{% endif %}
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">{{ t('imp.no_rows') }}</p>
+  {% endif %}
+</div>
+
+<script>
+// A student id that belongs to another name: the answer goes into the rows and the preview is worked out again.
+document.querySelectorAll(".imp-sib").forEach((sel) => sel.addEventListener("change", () => {
+  const form = document.getElementById("imp-again");
+  const data = JSON.parse(form.payload.value);
+  const row = data.rows[parseInt(sel.dataset.idx, 10)];
+  if (!row) return;
+  if (sel.value) row._sib = sel.value; else delete row._sib;
+  form.payload.value = JSON.stringify(data);
+  form.submit();
+}));
+</script>
+
+{% if crossed or errors or unenrolled %}
+<div class="card">
+  <div class="card-head">{{ t('imp.out_head') }}</div>
+  {% if crossed %}<p><b>{{ t('msg.roster_struck').format(n=crossed | length) }}</b>: <span class="imp-struck">{{ crossed | join('、') }}</span></p>{% endif %}
+  {% if unenrolled %}<p>{{ t('msg.unenrolled').format(n=unenrolled) }}</p>{% endif %}
+  {% if errors %}<p><b>{{ errors | length }} {{ t('msg.rows_problem') }}</b></p>
+  <ul class="small">{% for e in errors[:40] %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+</div>
+{% endif %}
+{% endblock %}

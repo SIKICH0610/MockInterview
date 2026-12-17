@@ -39,4 +39,7 @@
 {% else %}
 <div class="card"><p class="muted">{{ t('admin.no_students') }}</p></div>
 {% endif %}
+{% if absent %}
+<p class="muted small list-absent" data-live-key="absent"><b>{{ t('students.absent') }}</b> ({{ absent | length }}): {% for st in absent %}{{ st.name }}{{ ', ' if not loop.last }}{% endfor %} · {{ t('wb.absent_note') }}</p>
+{% endif %}
 {% endblock %}

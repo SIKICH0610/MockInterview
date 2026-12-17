@@ -10,7 +10,7 @@ from .auth import AUTH_COOKIE, TOKEN_TTL, hash_password, make_token, parse_token
 from .db import Base, engine, get_db, SessionLocal
 from .i18n import cur_lang, current_lang, t
 from .models import AssessSession, Teacher
-from .routers import admin, api, report, workbench
+from .routers import admin, api, mailbox, report, workbench
 from .schema import upgrade_schema
 from .seed import seed_questions
 from .templating import templates
@@ -31,7 +31,7 @@ async def lang_middleware(request: Request, call_next):
         current_lang.reset(token)
 
 
-PUBLIC_PREFIXES = ("/static/", "/lang/", "/favicon.ico", "/stages")
+PUBLIC_PREFIXES = ("/static/", "/lang/", "/favicon.ico", "/stages", "/mailbox/callback")
 
 
 @app.middleware("http")
@@ -106,6 +106,7 @@ app.include_router(admin.router)
 app.include_router(workbench.router)
 app.include_router(api.router)
 app.include_router(report.router)
+app.include_router(mailbox.router)
 
 
 @app.on_event("startup")

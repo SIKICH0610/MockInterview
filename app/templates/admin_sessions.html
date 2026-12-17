@@ -11,7 +11,7 @@
     <a class="btn btn-ghost" href="/admin/papers">{{ t('btn.papers') }}</a>
     <a class="btn btn-ghost" href="/admin/bank">{{ t('bank.title') }}</a>
     <a class="btn btn-ghost" href="/admin/teachers">{{ t('admin.teachers.link') }}</a>
-    <a class="btn btn-ghost" href="/admin/mailbox">{{ t('mailbox.title') }}</a>
+    <a class="btn btn-ghost" href="/mailbox">{{ t('mailbox.title') }}</a>
   </div>
 </div>
 {% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
@@ -50,6 +50,7 @@
         </form>
         <a class="btn rn-view" href="/admin/sessions/{{ se.id }}">{{ t('btn.open') }}</a>
         <button class="btn btn-ghost btn-icon rn-view" type="button" data-rn-open title="{{ t('sessions.rename') }}" aria-label="{{ t('sessions.rename') }} {{ se.label }}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+        <button class="btn btn-ghost btn-icon btn-merge rn-view" type="button" data-merge-open="{{ se.id }}" title="{{ t('sessions.merge') }}" aria-label="{{ t('sessions.merge') }} {{ se.label }}"><svg width="26" height="20" viewBox="0 0 30 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4" cy="5" r="2.4" fill="currentColor" stroke="none"/><circle cx="4" cy="19" r="2.4" fill="currentColor" stroke="none"/><path d="M4 5h4c4 0 5 7 9 7"/><path d="M4 19h4c4 0 5-7 9-7"/><path d="M17 12h10"/><path d="M23 8l4 4-4 4"/></svg><span>{{ t('merge.go') }}</span></button>
         <form method="post" action="/admin/sessions/{{ se.id }}/clear" class="inline clear-form rn-view"
               data-label="{{ se.label }}" data-prompt="{{ t('confirm.clear_results').format(label=se.label) }}">
           <input type="hidden" name="confirm_label" value="">
@@ -71,7 +72,38 @@
   <p class="muted">{{ t('admin.no_sessions') }}</p>
   {% endif %}
 </div>
+{% for se in sessions %}
+{% set others = sessions | rejectattr('id', 'equalto', se.id) | selectattr('paper_id', 'equalto', se.paper_id) | list %}
+<dialog class="merge-dlg" id="merge-{{ se.id }}">
+  <form method="post" action="/admin/sessions/{{ se.id }}/merge" data-src="{{ se.label }}" data-confirm="{{ t('merge.confirm') }}">
+    <h2>{{ t('merge.title').format(label=se.label) }}</h2>
+    <p>{{ t('merge.explain').format(label=se.label, n=counts[se.id]) }}</p>
+    <p class="muted small">{{ t('merge.rules') }}</p>
+    {% if others %}
+    <label>{{ t('merge.into') }}
+      <select name="into" required>
+        {% for o in others %}<option value="{{ o.id }}">{{ o.date }} · {{ o.label }} ({{ counts[o.id] }})</option>{% endfor %}
+      </select>
+    </label>
+    {% else %}<p class="flash">{{ t('merge.none') }}</p>{% endif %}
+    <div class="merge-btns">
+      <button class="btn btn-ghost" type="button" data-merge-close>{{ t('btn.cancel_edit') }}</button>
+      {% if others %}<button class="btn" type="submit">{{ t('merge.go') }}</button>{% endif %}
+    </div>
+  </form>
+</dialog>
+{% endfor %}
 <script>
+/* merge: a dialog per session, then one more "are you sure" naming both sessions */
+document.querySelectorAll("[data-merge-open]").forEach((b) => b.addEventListener("click", () => document.getElementById("merge-" + b.dataset.mergeOpen).showModal()));
+document.querySelectorAll(".merge-dlg").forEach((d) => {
+  d.querySelector("[data-merge-close]").addEventListener("click", () => d.close());
+  const f = d.querySelector("form");
+  f.addEventListener("submit", (e) => {
+    const sel = f.querySelector("[name=into]"), dst = sel.options[sel.selectedIndex].textContent.trim();
+    if (!confirm(f.dataset.confirm.replaceAll("{src}", f.dataset.src).replaceAll("{dst}", dst))) e.preventDefault();
+  });
+});
 document.querySelectorAll(".clear-form").forEach((f) => {
   f.addEventListener("submit", (e) => {
     const typed = prompt(f.dataset.prompt);

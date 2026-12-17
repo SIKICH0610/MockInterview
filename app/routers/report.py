@@ -40,6 +40,8 @@ from ..models import (
 from ..report_i18n import (
     ABILITY_ZH,
     ability_name,
+    eng_dim,
+    eng_dim_name,
     dim_label,
     dim_value,
     LEGACY_DIM_VALUE,
@@ -58,6 +60,36 @@ router = APIRouter()
 
 
 CHALLENGE_CLASS = {"K": "PreK Challenge", "TK": "K3 Challenge"}  # the child's level -> the Think Academy class
+SEL_CHALLENGE_SHARE = 0.9  # share of the SEL points a child could earn that the challenge class asks for
+
+
+def takes_classes(course):
+    """True / False / None (unknown) from the roster's class column: a long-term class (Math or ELA) counts as
+    studying with us; "N/A" and a short-term class do not. An empty or unrecognised entry is unknown."""
+    c = " ".join((course or "").lower().split())
+    if not c:
+        return None
+    if c in ("n/a", "na", "none", "no", "-", "无", "否") or "short" in c or "短期" in c:
+        return False
+    if "long" in c or "长期" in c:
+        return True
+    return None
+
+
+def recommended_class(st, math_total, math_max, math_missing, expr_sum, expr_max, sel_res):
+    """The class named on the report cover, or "" for no row. Only for a child who is not in a long-term class
+    with us, and only the challenge class: every mathematics task at full marks, every mathematics expression
+    rating at full marks, and at least 90% of the SEL points that were observed."""
+    if takes_classes(st.course) is not False:
+        return ""
+    if not (math_max and not math_missing and math_total == math_max):
+        return ""
+    if expr_max and expr_sum != expr_max:
+        return ""
+    sel_max = (sel_res or {}).get("max") or 0
+    if not sel_max or (sel_res.get("score") or 0) < SEL_CHALLENGE_SHARE * sel_max:
+        return ""
+    return CHALLENGE_CLASS.get(st.level, "")
 
 
 def _score_means(q, R, rlang):
@@ -130,8 +162,9 @@ SEP_LABEL = {
 }
 
 
-def _radar_svg(axes, student_name="Student", avg_label="Session average"):
-    """axes: list of (label, pct 0..1 or None, avg_pct 0..1 or None)."""
+def _radar_svg(axes, student_name="Student", avg_label="Session average", wrap=0):
+    """axes: list of (label, pct 0..1 or None, avg_pct 0..1 or None).
+    wrap: when set, long axis labels are broken into lines of at most that many characters."""
     n = len(axes)
     cx, cy, radius = 200, 148, 96
 
@@ -190,6 +223,23 @@ def _radar_svg(axes, student_name="Student", avg_label="Session average"):
             anchor = "start"
         elif lx < cx - 8:
             anchor = "end"
+        if wrap:
+            lines, cur = [], ""
+            for w in label.split(" "):
+                if cur and len(cur) + 1 + len(w) > wrap:
+                    lines.append(cur)
+                    cur = w
+                else:
+                    cur = (cur + " " + w).strip()
+            lines.append(cur)
+            # above the chart the lines grow upward, below it downward, beside it they are centred
+            y0 = ly - 12 * (len(lines) - 1) if ly < cy - 8 else (ly if ly > cy + 8 else ly - 6 * (len(lines) - 1))
+            for k, line in enumerate(lines):
+                parts.append(
+                    f'<text x="{lx:.1f}" y="{y0 + 12 * k:.1f}" font-size="10.5" font-weight="700" fill="#8A7A6D" '
+                    f'text-anchor="{anchor}" dominant-baseline="middle">{html_mod.escape(line)}</text>'
+                )
+            continue
         words = html_mod.escape(label).split(" ")
         if len(words) > 1 and len(label) > 12:
             line1, line2 = " ".join(words[:-1]), words[-1]
@@ -253,6 +303,7 @@ def _cohort_rows(db, session_ids, level, paper_id):
             r = recs.get((p.id, c))
             if _scored(r) and r.academic is not None:
                 e += r.academic
+                row["abilities"][c] = r.academic  # English tasks too: the English abilities page compares them
         for c in expr_codes:
             r = recs.get((p.id, c))
             if _scored(r) and r.expression is not None:
@@ -266,25 +317,12 @@ def _cohort_rows(db, session_ids, level, paper_id):
 
 
 def _dim_stats(rows, sid, key, mine):
-    """Reference-report cohort stats: avg, rank, Top% (percentile with
-    half-weight for ties)."""
+    """The child's score and the cohort average. No rank and no standing: the report never ranks children."""
     vals = [r[key] for r in rows]
     n = len(vals)
     if n <= 1:
-        return {"n": n, "avg": None, "rank": None, "top": None, "mine": mine}
-    avg = sum(vals) / n
-    below = sum(1 for v in vals if v < mine)
-    ties = sum(1 for v in vals if v == mine)
-    percentile = (below + 0.5 * ties) / n * 100
-    top = 100 - percentile
-    rank = 1 + sum(1 for v in vals if v > mine)
-    return {
-        "n": n,
-        "avg": round(avg, 1),
-        "rank": f"{rank} / {n}",
-        "top": f"Top {top:.0f}%",
-        "mine": mine,
-    }
+        return {"n": n, "avg": None, "mine": mine}
+    return {"n": n, "avg": round(sum(vals) / n, 1), "mine": mine}
 
 
 def _scored(r):
@@ -351,7 +389,7 @@ def collect_report_facts(db, st):
 
     # multi-dimension rubric ratings
     dim_raw = {(o.stage, o.dim): o.response for o in obs if o.dim and o.response}
-    for stage, dims in paper_dims(db, paper_id).items():
+    for stage, dims in paper_dims(db, paper_id, on_date=s.date).items():
         vals = [
             f"{d['label']}: {dim_raw[(stage, d['key'])]}"
             + _rating_level(dim_raw[(stage, d["key"])], d["options"])
@@ -458,6 +496,14 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
     obs = db.query(StageObs).filter_by(student_id=st.id).order_by(StageObs.created_at).all()
     events = db.query(Event).filter_by(student_id=st.id).order_by(Event.created_at).all()
     review = db.query(Review).filter_by(student_id=st.id).first()
+    # Parent view and the PDF show the parent wording of the notes and the Teacher's View. Whatever has
+    # never been written is written now, once (app/ainotes.py); a failure never blocks the report.
+    parent_mode = request.query_params.get("view") == "parent" or request.query_params.get("for") == "pdf"
+    ai_error = ""
+    if parent_mode:
+        from .. import ainotes as _ain
+
+        ai_error = _ain.ensure(db, st)
     summary = db.query(Summary).filter_by(student_id=st.id).first()
     teacher_names = {t.id: t.name for t in db.query(Teacher).all()}
 
@@ -524,6 +570,10 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
     )
     # the story part's one note per child (its questions are not answered one by one any more)
     story_note = next((o.note for o in obs if o.stage == story_stage and o.prompt_index is None and not o.dim and o.note), "")
+    story_note_key = next((f"obs:{o.id}" for o in obs if o.stage == story_stage and o.prompt_index is None and not o.dim and o.note), "")
+    from .. import ainotes
+
+    ai_notes, ai_counts = ainotes.state(db, st)
     gen = {}
     for stage in general_stages:
         row = next(
@@ -535,10 +585,21 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
     # plus tier classification for the auto analysis (option lists are
     # ordered best -> weakest in the paper's rubric)
     dim_raw = {(o.stage, o.dim): o.response for o in obs if o.dim and o.response}
-    dims_map = paper_dims(db, paper_id)
+    dims_map = paper_dims(db, paper_id, on_date=s.date)
     stage_dim_values = {}
     dim_strength_labels, dim_growth_labels = [], []
     has_dims = False
+    from .. import sel as selmod
+
+    def _dim_loc(d):
+        return (d["label_zh"] or dim_label("zh", d["label"])) if rlang == "zh" else dim_label("en", d["label"])
+
+    def _dim_val(d, raw):
+        if rlang == "zh":
+            pair = next(((en, zh) for en, zh in d["options"] if en == raw), None)
+            return pair[1] if pair and pair[1] else dim_value("zh", raw)
+        return dim_value("en", raw)
+
     for stage, dlist in dims_map.items():
         vals = []
         for d in dlist:
@@ -565,6 +626,11 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
                     dim_growth_labels.append(loc)
         if vals:
             stage_dim_values[stage] = vals
+    sel_res = selmod.score(dims_map, sep_stage, sep.response if sep else None, dim_raw)
+    for it in sel_res["items"]:
+        if it["d"] is not None:
+            it["label"] = _dim_loc(it["d"])
+            it["disp"] = _dim_val(it["d"], it["value"])
     # a label rated top in one stage and bottom in another is mixed — drop both
     mixed = set(dim_strength_labels) & set(dim_growth_labels)
     dim_strength_labels = [x for x in dim_strength_labels if x not in mixed]
@@ -580,7 +646,6 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
     if cmp_mode == "paper":
         sess_ids = [x.id for x in db.query(AssessSession).filter_by(paper_id=paper_id).all()]
         cmp_label = R["cmp_paper"]
-        rank_cap = R["rank_paper"]
         cmp_desc = R["cmp_desc_paper"]
     elif cmp_mode == "range" and cmp_from and cmp_to:
         sess_ids = [
@@ -596,21 +661,17 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
         if s.id not in sess_ids:
             sess_ids.append(s.id)
         cmp_label = R["cmp_range"].format(f=cmp_from, t=cmp_to)
-        rank_cap = R["rank_range"].format(f=cmp_from, t=cmp_to)
         cmp_desc = R["cmp_desc_range"].format(f=cmp_from, t=cmp_to)
     else:
         cmp_mode = "session"
         sess_ids = [s.id]
         cmp_label = R["cmp_session"]
-        rank_cap = R["rank_session"]
         cmp_desc = R["cmp_desc_session"]
 
     cohort, _mcodes, _ecodes = _cohort_rows(db, sess_ids, st.level, paper_id)
     dims = {
         "math": _dim_stats(cohort, st.id, "math", math_total),
         "eng": _dim_stats(cohort, st.id, "eng", eng_total),
-        "sel": _dim_stats(cohort, st.id, "sel", sel_score),
-        "cs": _dim_stats(cohort, st.id, "cs", cs_score),
     }
     cohort_n = dims["math"]["n"]
 
@@ -667,6 +728,30 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
         [(a["disp"], a["pct"], a["avg_pct"]) for a in abilities], st.name, cmp_label
     )
 
+    # --- English abilities (as many as this interview has): same radar + table as mathematics ---
+    eng_abilities = []
+    for name in dict.fromkeys(eng_dim(x.ability) for x in eng_qs):
+        qs_a = [x for x in eng_qs if eng_dim(x.ability) == name]
+        vals = [recs[x.code].academic for x in qs_a
+                if _scored(recs.get(x.code)) and recs[x.code].academic is not None]
+        observed = bool(vals)
+        avgs = [v for v in (_ability_avg(x.code) for x in qs_a) if v is not None]
+        eng_abilities.append(
+            {
+                "name": name,
+                "disp": eng_dim_name(rlang, name),
+                "score": sum(vals) if observed else None,
+                "max": 2 * len(vals) if observed else 2 * len(qs_a),
+                "pct": (sum(vals) / (2 * len(vals))) if observed else None,
+                "avg_pct": (sum(avgs) / len(avgs)) if avgs else None,
+                "evidence": " · ".join(f"{x.code} · {x.title}" for x in qs_a),
+                "observed": observed,
+            }
+        )
+    # a radar needs at least three axes; with fewer, the table alone is shown
+    eng_radar = (_radar_svg([(a["disp"], a["pct"], a["avg_pct"]) for a in eng_abilities], st.name, cmp_label, wrap=14)
+                 if len(eng_abilities) >= 3 else "")
+
     # cover highlights: star the strongest observed abilities
     observed_p = [a for a in abilities if a["pct"] is not None]
     if observed_p:
@@ -678,6 +763,13 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
     # hide the notes column entirely when nobody wrote notes
     math_has_notes = any(r and r.note for _, r in math_rows)
     eng_has_notes = any(r and r.note for _, r in eng_rows)
+    if parent_mode:  # parents see the parent wording: the column is there only when some of it exists
+        _lk = "zh" if rlang == "zh" else "en"
+
+        def _has_ai(rows):
+            return any(ai_notes.get(f"task:{q.code}", {}).get("status") == "ok" and ai_notes[f"task:{q.code}"][_lk] for q, _ in rows)
+
+        math_has_notes, eng_has_notes = _has_ai(math_rows), _has_ai(eng_rows)
 
     # rule-based bilingual analysis paragraphs
     _chal_m, _noobs_m, _str_m = [], [], []
@@ -764,7 +856,11 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
     base_qs = f"cmp={cmp_mode}"
     if cmp_mode == "range" and cmp_from and cmp_to:
         base_qs += f"&from={cmp_from}&to={cmp_to}"
-    lang_urls = {x: f"?rlang={x}&{base_qs}" for x in ("en", "zh")}
+    # two ways to look at the page: the teacher's (editing, AI draft, PDF tools) and the parent's (only the finished report)
+    view = "parent" if request.query_params.get("view") == "parent" else "teacher"
+    vq = "&view=parent" if view == "parent" else ""
+    lang_urls = {x: f"?rlang={x}&{base_qs}{vq}" for x in ("en", "zh")}
+    view_urls = {"teacher": f"?rlang={rlang}&{base_qs}", "parent": f"?rlang={rlang}&{base_qs}&view=parent"}
 
     return templates.TemplateResponse(
         request,
@@ -795,11 +891,19 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
             "cs_score": cs_score,
             "sel_ded": sel_ded,
             "cs_ded": cs_ded,
+            # the report shows what was recorded, not a score: distraction count and number of SEL notes
+            "sel": sel_res,
+            "cs_n": sum((e.count or 1) for e in events if e.category == "CS" and e.followed),
+            "cs_other": sum(1 for e in events if e.category == "CS" and not e.followed),  # older free-form notes
+            "sel_n": sum(1 for e in events if e.category == "SEL"),
             "events": events,
             "sep": sep,
             "sep_label": sep_map.get(sep.response) if sep else None,
             "circle": circle,
             "story_note": story_note,
+            "story_note_key": story_note_key,
+            "ai_notes": ai_notes,
+            "ai_counts": ai_counts,
             "prompts": paper_prompts(db, paper_id, story_stage) if story_stage else [],
             "sep_stage": sep_stage,
             "story_stage": story_stage,
@@ -816,21 +920,26 @@ def report_page(stid: int, request: Request, db: Session = Depends(get_db)):
             "rlang": rlang,
             "ability_names": ABILITY_ZH if rlang == "zh" else {},
             "lang_urls": lang_urls,
+            "view": view,
+            "parent_mode": parent_mode,
+            "ai_error": ai_error,
+            "view_urls": view_urls,
+            # the newest saved PDF in the report's language (file names carry _EN_ / _CN_)
+            "latest_pdf": next((p for p in pdfs if f"_{'CN' if rlang == 'zh' else 'EN'}_" in (p.filename or "")), None),
             "stage_disp": stage_disp,
             "analysis": analysis,
             "math_has_notes": math_has_notes,
             "eng_has_notes": eng_has_notes,
             "abilities": abilities,
             "radar": radar,
+            "entry_year": __import__("app.entry_year", fromlist=["x"]).of(s),
+            "eng_abilities": eng_abilities,
+            "eng_radar": eng_radar,
             "dims": dims,
             "cohort_n": cohort_n,
             "cmp_mode": cmp_mode,
             "cmp_label": cmp_label,
-            "rank_cap": rank_cap,
-            # full marks in mathematics with classroom skills (focus) at 45 or more of 50:
-            # recommend the challenge class of the child's level. No row on the cover otherwise.
-            "challenge_class": (CHALLENGE_CLASS.get(st.level, "") if math_max and not math_missing and math_total == math_max
-                                and cs_score >= 45 else ""),
+            "challenge_class": recommended_class(st, math_total, math_max, math_missing, expr_sum, expr_max, sel_res),
             "score_means": {q.code: _score_means(q, R, rlang) for q, _ in math_rows + eng_rows},
             "cmp_desc": cmp_desc,
             "cmp_from": cmp_from,
@@ -983,48 +1092,85 @@ def _session_score_table(db, s):
     return rows
 
 
-@router.post("/report/batch/{sid}")
-def batch_archive(sid: int, request: Request, db: Session = Depends(get_db)):
-    """Admin: generate & store a PDF for every assessed child in the
-    session, plus one scores CSV archived at session level."""
+ARCHIVE_STALE = 180  # seconds without a sign of life before a running archive counts as dead
+
+
+def _archive_job(db, sid):
+    import json
+
+    from ..models import AppSetting
+
+    row = db.get(AppSetting, f"archive_job_{sid}")
+    try:
+        return json.loads(row.value) if row and row.value else {}
+    except ValueError:
+        return {}
+
+
+def _archive_job_set(db, sid, **fields):
+    import json
+    import time
+
+    from ..models import AppSetting
+
+    key = f"archive_job_{sid}"
+    row = db.get(AppSetting, key)
+    job = {}
+    if row and row.value:
+        try:
+            job = json.loads(row.value)
+        except ValueError:
+            job = {}
+    job.update(fields)
+    job["beat"] = time.time()
+    if row:
+        row.value = json.dumps(job)
+    else:
+        db.add(AppSetting(key=key, value=json.dumps(job)))
+    db.commit()
+    return job
+
+
+def _archive_public(job):
+    import time
+
+    out = {k: job.get(k) for k in ("state", "done", "total", "error", "pdf_count", "skipped", "csv_name", "time")}
+    if out["state"] == "running" and time.time() - (job.get("beat") or 0) > ARCHIVE_STALE:
+        out["state"], out["error"] = "failed", f"stopped after {job.get('pdf_count') or 0} PDFs (server restarted?)"
+    return out
+
+
+def _archive_run(sid, teacher_id, base, pub):
+    """The archive itself, in its own thread with its own database session: a PDF in each language for every
+    assessed child (each saved as soon as it is made), then the scores CSV. Progress goes to the job row."""
     import csv
     import io
-    import os
-
-    me = request.state.teacher
-    if not me or me.role != "admin":
-        return JSONResponse(status_code=403, content={"ok": False, "error": "admin only"})
-    s = db.get(AssessSession, sid)
-    if not s:
-        return JSONResponse(status_code=404, content={"ok": False, "error": "not found"})
-
-    rows = _session_score_table(db, s)
-    targets = [r["student"] for r in rows if r["has_records"]]
-    skipped = len(rows) - len(targets)
 
     from ..auth import make_token
+    from ..db import SessionLocal
 
-    port = request.url.port or 8008
-    base = os.environ.get("MI_SELF_URL", f"http://127.0.0.1:{port}")
-
-    from urllib.parse import quote
-
-    _pub = quote(_public_base(request), safe="")
+    db = SessionLocal()
     pdf_count = 0
     try:
+        s = db.get(AssessSession, sid)
+        rows = _session_score_table(db, s)
+        targets = [r["student"] for r in rows if r["has_records"]]
+        skipped = len(rows) - len(targets)
+        _archive_job_set(db, sid, total=len(targets), skipped=skipped)
+
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
             context = browser.new_context()
-            context.add_cookies([{"name": "auth", "value": make_token(me.id), "url": base}])
+            context.add_cookies([{"name": "auth", "value": make_token(teacher_id), "url": base}])
             page = context.new_page()
-            for st in targets:
+            for i, st in enumerate(targets):
                 for rlang in ("en", "zh"):
                     page.goto(
-                        f"{base}/report/{st.id}?rlang={rlang}&for=pdf&pub={_pub}",
+                        f"{base}/report/{st.id}?rlang={rlang}&for=pdf&pub={pub}",
                         wait_until="networkidle",
-                        timeout=30000,
+                        timeout=90000,
                     )
                     pdf_bytes = page.pdf(
                         format="Letter",
@@ -1043,47 +1189,79 @@ def batch_archive(sid: int, request: Request, db: Session = Depends(get_db)):
                             ),
                             data=pdf_bytes,
                             size=len(pdf_bytes),
-                            teacher_id=me.id,
+                            teacher_id=teacher_id,
                         )
                     )
+                    db.commit()
                     pdf_count += 1
+                _archive_job_set(db, sid, done=i + 1, pdf_count=pdf_count)
             browser.close()
-    except Exception as e:  # noqa: BLE001
-        db.commit()
-        return JSONResponse(
-            status_code=500,
-            content={"ok": False, "error": f"pdf_failed after {pdf_count}: {e}"},
-        )
 
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(
-        ["Name", "Student ID", "Level", "Group", "Completed", "Math /12", "Expression /10",
-         "English /12", "SEL /50", "Classroom Skills /50", "Reviewed by"]
-    )
-    for r in rows:
+        buf = io.StringIO()
+        w = csv.writer(buf)
         w.writerow(
-            [r["name"], r["external_id"], r["level"], r["group"], r["completed"],
-             r["math"], r["expression"], r["english"], r["sel"], r["cs"], r["reviewed"]]
+            ["Name", "Student ID", "Level", "Group", "Completed", "Math /12", "Expression /10",
+             "English /12", "SEL /50", "Classroom Skills /50", "Reviewed by"]
         )
-    csv_bytes = ("﻿" + buf.getvalue()).encode("utf-8")
-    arch = SessionArchive(
-        session_id=s.id,
-        kind="scores_csv",
-        filename=f"{s.date}_{s.label.replace(' ', '_')}_scores.csv",
-        data=csv_bytes,
-        teacher_id=me.id,
-    )
-    db.add(arch)
-    db.commit()
-    return {
-        "ok": True,
-        "pdf_count": pdf_count,
-        "skipped": skipped,
-        "csv_id": arch.id,
-        "csv_name": arch.filename,
-        "time": arch.created_at.strftime("%m-%d %H:%M"),
-    }
+        for r in rows:
+            w.writerow(
+                [r["name"], r["external_id"], r["level"], r["group"], r["completed"],
+                 r["math"], r["expression"], r["english"], r["sel"], r["cs"], r["reviewed"]]
+            )
+        csv_bytes = ("﻿" + buf.getvalue()).encode("utf-8")
+        arch = SessionArchive(
+            session_id=s.id,
+            kind="scores_csv",
+            filename=f"{s.date}_{s.label.replace(' ', '_')}_scores.csv",
+            data=csv_bytes,
+            teacher_id=teacher_id,
+        )
+        db.add(arch)
+        db.commit()
+        _archive_job_set(db, sid, state="done", pdf_count=pdf_count, csv_name=arch.filename,
+                         time=arch.created_at.strftime("%m-%d %H:%M"))
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        try:
+            _archive_job_set(db, sid, state="failed", pdf_count=pdf_count, error=f"pdf_failed after {pdf_count}: {e}"[:300])
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        db.close()
+
+
+@router.post("/report/batch/{sid}")
+def batch_archive(sid: int, request: Request, db: Session = Depends(get_db)):
+    """Admin: start generating & storing a PDF for every assessed child in the session, plus one scores CSV.
+    The work runs in the background (a whole session takes minutes, longer than one request may last);
+    the page follows it through /report/batch/{sid}/status."""
+    import os
+    import threading
+    from urllib.parse import quote
+
+    me = request.state.teacher
+    if not me or me.role != "admin":
+        return JSONResponse(status_code=403, content={"ok": False, "error": "admin only"})
+    s = db.get(AssessSession, sid)
+    if not s:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "not found"})
+    now = _archive_public(_archive_job(db, sid))
+    if now["state"] == "running":  # already on its way: follow that one, never start a second
+        return {"ok": True, "started": False, **now}
+    port = request.url.port or 8008
+    base = os.environ.get("MI_SELF_URL", f"http://127.0.0.1:{port}")
+    pub = quote(_public_base(request), safe="")
+    _archive_job_set(db, sid, state="running", done=0, total=0, pdf_count=0, skipped=0, error="", csv_name="", time="")
+    threading.Thread(target=_archive_run, args=(sid, me.id, base, pub), daemon=True).start()
+    return {"ok": True, "started": True, "state": "running", "done": 0, "total": 0}
+
+
+@router.get("/report/batch/{sid}/status")
+def batch_archive_status(sid: int, request: Request, db: Session = Depends(get_db)):
+    me = request.state.teacher
+    if not me or me.role != "admin":
+        return JSONResponse(status_code=403, content={"ok": False, "error": "admin only"})
+    return {"ok": True, **_archive_public(_archive_job(db, sid))}
 
 
 @router.get("/archive/{aid}")
@@ -1106,8 +1284,13 @@ def download_pdf(pid: int, request: Request, db: Session = Depends(get_db)):
         return RedirectResponse("/wb", status_code=303)
     if not _can_view(request.state.teacher, row.student):
         return RedirectResponse("/wb", status_code=303)
+    from urllib.parse import quote
+
+    # ?dl=1: save to the device instead of opening in the browser. Names with Chinese characters go in filename*.
+    kind = "attachment" if request.query_params.get("dl") == "1" else "inline"
+    plain = row.filename.encode("ascii", "ignore").decode().replace('"', "").strip() or "report.pdf"
     return Response(
         content=row.data,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{row.filename}"'},
+        headers={"Content-Disposition": f"{kind}; filename=\"{plain}\"; filename*=UTF-8''{quote(row.filename, safe='')}"},
     )

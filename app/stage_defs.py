@@ -119,7 +119,7 @@ def clone_paper_defs(db, src_paper_id, dst_paper_id):
                 label=d.label,
                 label_zh=d.label_zh,
                 options=d.options,
-                sort=d.sort,
+                sort=d.sort, retired=d.retired,
             )
         )
     for p in db.query(StoryPromptDef).filter_by(paper_id=src_paper_id).all():
@@ -140,7 +140,7 @@ def parse_options(raw):
         return []
 
 
-def paper_dims(db, paper_id):
+def paper_dims(db, paper_id, on_date=None):
     """{stage: [{key, label, label_zh, options: [(en, zh), ...]}]}
     in canonical stage order; falls back to the built-in defaults when a
     paper has no rows (e.g. before the startup backfill ran)."""
@@ -156,8 +156,11 @@ def paper_dims(db, paper_id):
             opts = parse_options(r.options)
             if not opts:
                 continue
+            # a report (on_date = the session's date) leaves out an item retired by then
+            if on_date and r.retired and (r.retired_from or "") <= str(on_date):
+                continue
             out.setdefault(r.stage, []).append(
-                {"key": r.key, "label": r.label, "label_zh": r.label_zh or "", "options": opts}
+                {"key": r.key, "label": r.label, "label_zh": r.label_zh or "", "options": opts, "retired": bool(r.retired)}
             )
     if not out:
         for stage, dims in STAGE_DIMS.items():
@@ -199,3 +202,27 @@ def slug_key(label, taken):
         key = f"{base}{n}"
         n += 1
     return key
+
+
+RAISE_HAND = ("initiative", "Raises Hand to Answer Questions", "主动举手回答问题", [["Yes", "是"], ["No", "否"]])
+
+
+def move_raise_hand_to_story(db, paper_id, from_date, from_stage="Self Introduction", to_stage="Story Time"):
+    """Self-introduction is something every child does, so "raised a hand" is not a rating there; it belongs
+    to Story Time, where children choose whether to answer. For one interview: stop offering the item under
+    the self-introduction and add it to Story Time as the first item. Reports of sessions before `from_date`
+    keep what was recorded under the self-introduction; from that date on it is neither shown nor counted.
+    Nothing recorded is changed. Returns what it did."""
+    import json
+
+    done = []
+    old = db.query(StageDimDef).filter_by(paper_id=paper_id, stage=from_stage, key=RAISE_HAND[0]).first()
+    if old is not None and not old.retired:
+        old.retired, old.retired_from = True, str(from_date)
+        done.append(f"retired under {from_stage} from {from_date}")
+    if db.query(StageDimDef).filter_by(paper_id=paper_id, stage=to_stage, key=RAISE_HAND[0]).first() is None:
+        first = min([d.sort or 0 for d in db.query(StageDimDef).filter_by(paper_id=paper_id, stage=to_stage).all()] or [0])
+        db.add(StageDimDef(paper_id=paper_id, stage=to_stage, key=RAISE_HAND[0], label=RAISE_HAND[1], label_zh=RAISE_HAND[2],
+                           options=json.dumps(RAISE_HAND[3], ensure_ascii=False), sort=first - 1))
+        done.append("added to " + to_stage)
+    return done

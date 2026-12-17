@@ -143,13 +143,13 @@ Cloudflare 对单个请求有约 100 秒上限：整场一键存档如果学生�
 
 ---
 
-### 发送报告邮件（家长邮箱 + 官方发件邮箱）
+### 发送报告邮件（家长邮箱 + 老师的发件邮箱）
 
 学生表有 `parent_email`（家长邮箱，多个用逗号隔开）：导入订单表时自动读「Parent/Guardian Email Address」和「邮箱」，
 也可以在后台场次页逐个修改。发送页面：后台 → 场次 →「发送报告邮件」（汇总复核页也有同名按钮，仅管理员可见）。
 每个家庭单独一封，只附自己孩子最近生成的 PDF；正文由老师填写；BCC 收到每封的隐藏副本；发送记录在 `email_logs` 表。
 
-邮件通过 **Microsoft Graph** 从学校的 Microsoft 365 官方邮箱发出（不用 SMTP，不存邮箱密码）：
+邮件通过 **Microsoft Graph** 从老师自己的 Microsoft 365 邮箱发出（不用 SMTP，不存邮箱密码）。每位老师连接一次自己的邮箱，全部保存；发送页面的「发件人」选择用哪一个：
 
 1. IT 在 Azure 注册应用（Redirect URI 留空；Authentication → Allow public client flows = Yes；
    Microsoft Graph **Delegated**：Mail.Send、offline_access，共享邮箱另加 Mail.Send.Shared；需要时 Grant admin consent）。
@@ -159,12 +159,15 @@ Cloudflare 对单个请求有约 100 秒上限：整场一键存档如果学生�
    MI_MS_TENANT_ID=Directory (tenant) ID
    MI_MAIL_BCC=默认密送邮箱（可选）
    ```
-3. 管理员打开「管理后台 → 发件邮箱」，点「连接发件邮箱」，在 microsoft.com/devicelogin 输入验证码，用官方邮箱登录并同意。
+3. 每位老师打开「发件邮箱」（首页有入口，地址 `/mailbox`），点「连接我的邮箱」：直接进入 Microsoft 登录页，用自己的工作邮箱登录并同意，自动回到网站。
+   这需要网站的 https 地址（隧道地址，或 `MI_MS_REDIRECT_BASE` / https 的 `MI_PUBLIC_URL`），并在 Azure 应用的「身份验证 → 移动和桌面应用程序」里登记 `https地址/mailbox/callback`（管理员在发件邮箱页面能看到要登记的完整地址；隧道地址变了要重新登记）。
+   没有 https 地址时退回「用验证码连接」，那种方式需要 Azure 应用开启 Allow public client flows。
+   老师只能看到和移除自己的邮箱，管理员能看到全部。
    共享邮箱：先填共享邮箱地址，再用自己有 Send As 权限的账号登录。
 4. 在同一页「发送测试」发给自己确认。
 
 授权凭证（refresh token）用 `MI_SECRET_KEY` 派生的密钥加密后存在 `mail_account` 表。每天 3:10 自动续期一次，
-所以不会因为长期不发信而过期；改了 `MI_SECRET_KEY`、邮箱改密码、IT 撤销授权或公司策略要求重新登录时，需要管理员重新连接。
+所以不会因为长期不发信而过期；改了 `MI_SECRET_KEY`、邮箱改密码、IT 撤销授权或公司策略要求重新登录时，需要在「发件邮箱」页面重新连接那个邮箱。
 
 ```bash
 sudo cp deploy/mockinterview-mailrefresh.{service,timer} /etc/systemd/system/

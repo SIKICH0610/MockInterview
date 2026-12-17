@@ -1,4 +1,5 @@
 import io
+import json
 import re
 from urllib.parse import quote
 
@@ -43,6 +44,8 @@ from ..stage_defs import (
 )
 from ..services import mailer, pdfsrc
 from ..templating import templates
+
+from .. import leave
 
 router = APIRouter(prefix="/admin")
 
@@ -112,6 +115,22 @@ def rename_session(sid: int, label: str = Form(...), date: str = Form(""), back:
     return _redirect(dest, t("sessions.renamed").format(label=label))
 
 
+@router.post("/sessions/{sid}/entry-year")
+def set_entry_year(sid: int, year: str = Form(""), db: Session = Depends(get_db)):
+    """The year shown on the report cover ("Grade in 2027"). Empty = worked out from the session's date."""
+    from .. import entry_year
+
+    s = db.get(AssessSession, sid)
+    if not s:
+        return _redirect("/admin/sessions", t("msg.session_not_found"))
+    year = year.strip()
+    if year and not (re.fullmatch(r"\d{4}", year) and 2020 <= int(year) <= 2100):
+        return _redirect(f"/admin/sessions/{sid}", t("entry.bad"))
+    s.entry_year = int(year) if year else None
+    db.commit()
+    return _redirect(f"/admin/sessions/{sid}", t("entry.saved").format(y=entry_year.of(s)))
+
+
 @router.post("/sessions/{sid}/delete")
 def delete_session(sid: int, db: Session = Depends(get_db)):
     """Delete a whole session: its students, groups and everything recorded for them."""
@@ -123,6 +142,90 @@ def delete_session(sid: int, db: Session = Depends(get_db)):
         db.delete(s)
         db.commit()
     return _redirect("/admin/sessions", t("msg.session_deleted"))
+
+
+def _student_has_data(db, st):
+    """Whether anything was recorded for this child (scores, observations, distractions, comment, review, PDFs)."""
+    return any(db.query(m.id).filter(m.student_id == st.id).first() is not None
+               for m in (ItemRecord, StageObs, Event, Summary, Review, ReportPdf, AudioNote))
+
+
+@router.post("/sessions/{sid}/merge")
+def merge_session(sid: int, into: int = Form(...), db: Session = Depends(get_db)):
+    """Move everything of session `sid` into session `into`, then remove the emptied session.
+    Children keep all their records. Groups come along; a group with the same name as one already there joins it.
+    A child listed in both sessions (same student id, or same name when there is no id) is kept once: the copy
+    without any records is dropped. If both copies have records the merge is refused, so nothing is lost."""
+    from sqlalchemy import func
+
+    from .. import live
+    from ..audit import log_bulk
+    from ..models import ChangeLog, LiveVersion, Presence
+
+    src, dst = db.get(AssessSession, sid), db.get(AssessSession, into)
+    if not src or not dst or src.id == dst.id:
+        return _redirect("/admin/sessions", t("msg.session_not_found"))
+    if (src.paper_id or 0) != (dst.paper_id or 0):
+        return _redirect("/admin/sessions", t("msg.merge_paper"))
+    key = lambda st: ("id", st.external_id.strip()) if (st.external_id or "").strip() else ("name", " ".join(st.name.lower().split()))  # noqa: E731
+    have = {key(st): st for st in db.query(Student).filter_by(session_id=dst.id).all()}
+    moving = db.query(Student).filter_by(session_id=src.id).all()
+    clash = [st for st in moving if key(st) in have and _student_has_data(db, st) and _student_has_data(db, have[key(st)])]
+    if clash:
+        names = ", ".join(st.name for st in clash[:5]) + ("…" if len(clash) > 5 else "")
+        return _redirect("/admin/sessions", t("msg.merge_clash").format(n=len(clash), names=names))
+
+    dropped = 0
+    for st in list(moving):
+        twin = have.get(key(st))
+        if twin is None:
+            continue
+        gone = twin if _student_has_data(db, st) else st  # keep the copy that has records (the target's when neither has)
+        db.query(EmailLog).filter(EmailLog.student_id == gone.id).delete(synchronize_session=False)
+        if gone is st:
+            moving.remove(st)
+        db.delete(gone)
+        dropped += 1
+    db.flush()
+
+    groups_here = {g.name: g for g in db.query(Group).filter_by(session_id=dst.id).all()}
+    joined = moved_groups = 0
+    for g in db.query(Group).filter_by(session_id=src.id).all():
+        same = groups_here.get(g.name)
+        if same is None:
+            g.session_id = dst.id
+            groups_here[g.name] = g
+            moved_groups += 1
+            continue
+        if same.teacher_id is None:
+            same.teacher_id = g.teacher_id
+        for st in moving:
+            if st.group_id == g.id:
+                st.group_id = same.id
+        db.flush()
+        db.delete(g)
+        joined += 1
+    for st in moving:
+        st.session_id = dst.id
+    db.flush()
+    db.query(SessionArchive).filter_by(session_id=src.id).update({"session_id": dst.id}, synchronize_session=False)
+    db.query(ChangeLog).filter_by(session_id=src.id).update({"session_id": dst.id}, synchronize_session=False)
+    db.query(Presence).filter_by(session_id=src.id).delete(synchronize_session=False)
+    db.query(LiveVersion).filter_by(session_id=src.id).delete(synchronize_session=False)
+    label, n = src.label, len(moving)
+    log_bulk(db, dst.id, "merge_session", {"from": [label, dst.label], "students": [0, n], "groups": [0, moved_groups + joined]})
+    db.expire(src)  # its children moved away: nothing may be swept up by the delete below
+    assert db.query(func.count(Student.id)).filter_by(session_id=src.id).scalar() == 0
+    db.delete(src)
+    db.commit()
+    try:  # open pages of the target session reload their lists
+        live._publish([(0, dst.id)], roster=(dst.id,))
+    except Exception:  # noqa: BLE001
+        pass
+    msg = t("msg.merged").format(src=label, dst=dst.label, n=n, g=moved_groups + joined)
+    if dropped:
+        msg += "; " + t("msg.merge_dropped").format(n=dropped)
+    return _redirect("/admin/sessions", msg)
 
 
 @router.post("/sessions/{sid}/clear")
@@ -160,11 +263,13 @@ def session_detail(sid: int, request: Request, msg: str = "", db: Session = Depe
         request,
         "admin_session_detail.html",
         {
+            "entry_auto": __import__("app.entry_year", fromlist=["x"]).from_date(s.date),
             "levels": _session_levels(db, s),
             "s": s,
             "teachers": teachers,
             "groups": groups,
             "students": students,
+            "with_data": _students_with_data(db, [st.id for st in students]),
             "msg": msg,
             "active": "admin",
         },
@@ -329,48 +434,300 @@ def _parse_rows(rows, levels=("TK", "K")):
     return out, errors
 
 
-def _insert_students(db, sid, parsed):
-    """Adds new students; a duplicate (same id, or same name when there is no id)
-    is skipped, but fills in the parent email if that student has none yet.
-    Returns (added, skipped, emails_filled)."""
-    current = db.query(Student).filter_by(session_id=sid).all()
-    by_id = {st.external_id: st for st in current if st.external_id}
-    by_name = {st.name.lower(): st for st in current}
-    added = skipped = filled = 0
+def _is_roster(header):
+    """The registration sheet with rooms and teachers: Classroom | Group (the teacher) | Name | DOB | Grade | ID | ...
+    (any column with "email" / "邮箱" in its heading is the parent email)."""
+    low = [str(h).lower().strip() for h in header]
+    return (any("classroom" in h or h in ("room", "教室") for h in low)
+            and any(h in ("group", "teacher", "分组", "老师", "组") for h in low)
+            and any(h == "name" or "姓名" in h or "student name" in h for h in low))
+
+
+def _parse_roster_rows(rows, levels, struck=()):
+    """Rows of the registration sheet -> students carrying "_room" and "_teacher".
+    Classroom and Group are merged cells in the sheet, so only their first row has a value: an empty cell
+    takes the value above it. `struck` lists, row by row, the crossed-out cells (.xlsx only): a child whose name is
+    crossed out is left out - returned as {"_struck": True, "_skip": True} so the caller can count it - while the room
+    and teacher on that row still apply to the rows under it. Returns (students, problems)."""
+    low = [str(h).lower().strip() for h in rows[0]]
+
+    def col(test):
+        return next((i for i, h in enumerate(low) if test(h)), None)
+
+    ri = col(lambda h: "classroom" in h or h in ("room", "教室"))
+    gi = col(lambda h: h in ("group", "teacher", "分组", "老师", "组"))
+    ni = col(lambda h: h == "name") if col(lambda h: h == "name") is not None else col(lambda h: "姓名" in h or "student name" in h)
+    li = col(lambda h: h in ("grade", "level", "年级", "档位"))
+    is_mail = lambda h: "email" in h or "e-mail" in h or "邮箱" in h or "邮件" in h or h == "mail"  # noqa: E731
+    mail_cols = [i for i, h in enumerate(low) if is_mail(h)]  # every email column counts (parent 1, parent 2, ...)
+    ei = col(lambda h: not is_mail(h) and ("id" in h.replace(" ", "") and "grade" not in h or "学号" in h or "编号" in h))
+    ci = col(lambda h: "new/current" in h or h in ("course", "class", "课程"))
+    cell = lambda r, i: (r[i].strip() if i is not None and i < len(r) and r[i] is not None else "")  # noqa: E731
+    out, errors, room, teacher = [], [], "", ""
+    for idx, r in enumerate(rows[1:], 2):
+        if cell(r, ri):
+            room, teacher = re.sub(r"\.0$", "", cell(r, ri)), ""  # a new room: its first row also names the teacher
+        if cell(r, gi):
+            teacher = cell(r, gi)
+        name = cell(r, ni)
+        if not name:
+            continue
+        if idx - 1 < len(struck) and ni in struck[idx - 1]:  # crossed out in the sheet: not coming
+            out.append({"_struck": True, "_skip": True, "name": name})
+            continue
+        level = cell(r, li).upper()
+        if level not in levels:
+            errors.append(f"Row {idx} ({name}): level must be {' / '.join(levels)}")
+            continue
+        out.append({"name": name, "level": level, "external_id": re.sub(r"\.0$", "", cell(r, ei)), "course": cell(r, ci)[:255],
+                    "parent_email": _join_emails(cell(r, i) for i in mail_cols),
+                    "_room": room, "_teacher": teacher})
+    return out, errors
+
+
+def _match_teacher(teachers, text):
+    """The account a sheet's teacher name means: the same name, or the only account that has it as one of its words
+    ("Esther" -> "Esther Wang"). None when nobody or more than one account fits."""
+    want = " ".join(text.lower().split())
+    if not want:
+        return None
+    same = [x for x in teachers if " ".join(x.name.lower().split()) == want]
+    if len(same) == 1:
+        return same[0]
+    words = [x for x in teachers if want in re.split(r"[\s.·,]+", x.name.lower())]
+    return words[0] if len(words) == 1 else None
+
+
+def _place_roster(db, sid, parsed):
+    """Groups of the registration sheet: one per room and teacher, named "<room> · <teacher>", with the teacher's
+    account attached. Children added by this import go into their group; a child who was already in the session
+    is only placed when they have no group yet (what is there is never overwritten).
+    Returns {"groups", "new", "placed", "unknown": [names]}."""
+    teachers = db.query(Teacher).filter_by(active=True).all()
+    groups = {g.name: g for g in db.query(Group).filter_by(session_id=sid).all()}
+    seen, new, placed, unknown = set(), 0, 0, []
     for p in parsed:
-        ext = p.get("external_id", "")
-        dup = by_id.get(ext) if ext else by_name.get(p["name"].lower())
-        if dup is not None:
+        st, room, who = p.get("_obj"), p.get("_room", ""), p.get("_teacher", "")
+        if st is None or not (room or who) or p.get("_repeat"):
+            continue
+        if not p.get("_new") and st.group_id is not None:
+            continue
+        acct = _match_teacher(teachers, who)
+        if who and acct is None and who not in unknown:
+            unknown.append(who)
+        name = _roster_group_name(room, who, acct)
+        g = groups.get(name)
+        if g is None:
+            g = Group(session_id=sid, name=name, teacher_id=acct.id if acct else None)
+            db.add(g)
+            db.flush()
+            groups[name] = g
+            new += 1
+        elif acct is not None and g.teacher_id is None:
+            g.teacher_id = acct.id
+        seen.add(g.id)
+        if st.group_id != g.id:
+            st.group_id = g.id
+            placed += 1
+    db.commit()
+    return {"groups": len(seen), "new": new, "placed": placed, "unknown": unknown}
+
+
+def _roster_group_name(room, who, acct):
+    return " · ".join(x for x in (room, acct.name if acct else who) if x)[:80]
+
+
+def _roster_msg(res):
+    msg = t("msg.roster").format(g=res["groups"], new=res["new"], n=res["placed"])
+    if res["unknown"]:
+        msg += "; " + t("msg.roster_unknown").format(names=", ".join(res["unknown"][:8]))
+    return msg
+
+
+FILL_FIELDS = ("parent_email", "external_id", "grade", "course")  # filled on a child already there, only when empty
+
+
+def _name_key(name):
+    return " ".join((name or "").lower().split())
+
+
+def _plan_import(db, sid, parsed, levels=()):
+    """What importing these rows into the session would do, without doing it. One entry per row:
+    {"p": the row, "st": the child already in the session or None, "fill": {field: value to fill in},
+     "group": True when the child has no group yet and the sheet gives one, "repeat": the row repeats an earlier one,
+     "clash": the other name(s) carrying the row's student id, when nobody has said yet what to do about it}.
+    A child counts as already there by student id AND name, or by name alone when either side has no id.
+    The same id under another name (siblings can share one) is never settled silently: the row waits for the
+    admin's word in p["_sib"]: "add" takes it in as a child of its own, "same" treats it as the child already
+    there. Nothing a child already has is changed: only empty fields are filled (email, id, grade, course, an
+    unrecognised level, no group)."""
+    current = db.query(Student).filter_by(session_id=sid).all()
+    by_id, by_name = {}, {}
+    for st in current:
+        if st.external_id:
+            by_id.setdefault(st.external_id, []).append(st)
+        by_name.setdefault(_name_key(st.name), st)
+    seen_id, seen_name, plan = {}, set(), []  # seen_id: id -> {name key: name} of the rows taken so far
+    for p in parsed:
+        ext, low = p.get("external_id", ""), _name_key(p["name"])
+        st, clash, repeat = None, [], False
+        if ext:
+            there = by_id.get(ext, [])
+            st = next((x for x in there if _name_key(x.name) == low), None)
+            if st is None:
+                cand = by_name.get(low)  # the sheet has an id, the child in the session was entered without one
+                if cand is not None and not cand.external_id:
+                    st = cand
+            earlier = seen_id.get(ext, {})
+            repeat = low in earlier
+            if st is None and not repeat:
+                others = [x.name for x in there] + [n for k, n in earlier.items()]
+                if others:
+                    if p.get("_sib") == "add":
+                        pass  # a sibling: a child of their own
+                    elif p.get("_sib") == "same":
+                        if there:
+                            st = there[0]
+                        else:
+                            repeat = True
+                    else:
+                        clash = sorted(set(others))
+            if not clash:
+                seen_id.setdefault(ext, {})[low] = p["name"]
+        else:
+            st = by_name.get(low)
+            repeat = low in seen_name
+        if not clash:
+            seen_name.add(low)
+        fill, group = {}, False
+        if st is not None and not repeat and not clash:
+            for f in FILL_FIELDS:
+                if p.get(f) and not (getattr(st, f) or "").strip():
+                    fill[f] = p[f]
+            if levels and st.level not in levels and p.get("level") in levels:
+                fill["level"] = p["level"]
+            group = st.group_id is None and bool(p.get("_room") or p.get("_teacher"))
+        plan.append({"p": p, "st": st, "fill": fill, "group": group, "repeat": repeat, "clash": clash})
+    return plan
+
+
+def _insert_students(db, sid, parsed, levels=()):
+    """Adds the children who are not in the session yet; a child already there is left as they are, except that
+    empty fields are filled from the sheet (see _plan_import). A row whose student id belongs to another name and
+    that nobody decided about is left out ("_clash" is set on it).
+    Keys starting with "_" are notes for the caller, not student fields; each entry gets "_obj", its student, and
+    "_new" when it was added. Returns (added, skipped, how many children already there got something filled in)."""
+    added = skipped = filled = 0
+    made = {}
+    for e in _plan_import(db, sid, parsed, levels):
+        p, st = e["p"], e["st"]
+        key = (p.get("external_id", ""), _name_key(p["name"]))
+        if e["clash"]:
+            p["_clash"] = True
+            continue
+        if e["repeat"]:
             skipped += 1
-            if p.get("parent_email") and not (dup.parent_email or "").strip():
-                dup.parent_email = p["parent_email"]
+            p["_repeat"] = True
+            p["_obj"] = st or made.get(key) or next((v for k, v in made.items() if k[0] and k[0] == key[0]), None)
+            continue
+        if st is not None:
+            skipped += 1
+            p["_obj"] = st
+            for f, v in e["fill"].items():
+                setattr(st, f, v)
+            if e["fill"] or e["group"]:
                 filled += 1
             continue
-        st = Student(session_id=sid, **p)
+        st = Student(session_id=sid, **{k: v for k, v in p.items() if not k.startswith("_")})
         db.add(st)
-        if ext:
-            by_id[ext] = st
-        by_name[p["name"].lower()] = st
+        p["_obj"], p["_new"] = st, True
+        made[key] = st
         added += 1
     db.commit()
     return added, skipped, filled
 
 
+IMPORT_KEYS = ("name", "level", "external_id", "grade", "course", "parent_email", "_room", "_teacher", "_sib")
+
+
+def _import_preview(request, db, sid, parsed, errors, roster, crossed=(), unenrolled=0):
+    """The page shown before anything is imported: what each row of the sheet would do."""
+    s = db.get(AssessSession, sid)
+    levels = _session_levels(db, s)
+    teachers = db.query(Teacher).filter_by(active=True).all()
+    groups = {g.id: g.name for g in db.query(Group).filter_by(session_id=sid).all()}
+    rows, new_groups, unknown = [], [], []
+    for idx, e in enumerate(_plan_import(db, sid, parsed, levels)):
+        p, st = e["p"], e["st"]
+        target = ""
+        if roster and (p.get("_room") or p.get("_teacher")):
+            acct = _match_teacher(teachers, p.get("_teacher", ""))
+            target = _roster_group_name(p.get("_room", ""), p.get("_teacher", ""), acct)
+            goes = not e["repeat"] and not e["clash"] and (st is None or e["group"])
+            if goes and p.get("_teacher") and acct is None and p["_teacher"] not in unknown:
+                unknown.append(p["_teacher"])
+            if goes and target not in groups.values() and target not in new_groups:
+                new_groups.append(target)
+        kind = ("clash" if e["clash"] else "repeat" if e["repeat"] else "new" if st is None
+                else "fill" if (e["fill"] or e["group"]) else "same")
+        rows.append({
+            "idx": idx, "clash": e["clash"], "sib": p.get("_sib", ""),
+            "kind": kind, "name": p["name"], "external_id": p.get("external_id", ""), "level": p.get("level", ""),
+            # for a child already there: the email they will have afterwards (theirs, unless it was empty)
+            "email": p.get("parent_email", "") if st is None or "parent_email" in e["fill"] else (st.parent_email or ""),
+            "group": target,
+            "fill": list(e["fill"]) + (["group"] if e["group"] else []),
+            "has_group": groups.get(st.group_id, "") if st is not None and st.group_id else "",
+        })
+    order = {"clash": 0, "new": 1, "fill": 2, "same": 3, "repeat": 4}
+    rows.sort(key=lambda r: order[r["kind"]])
+    counts = {k: sum(1 for r in rows if r["kind"] == k) for k in order}
+    payload = [{k: p.get(k, "") for k in IMPORT_KEYS if k in p} for p in parsed]
+    return templates.TemplateResponse(
+        request,
+        "admin_import_preview.html",
+        {"s": s, "rows": rows, "counts": counts, "errors": errors, "crossed": list(crossed), "unenrolled": unenrolled,
+         "roster": roster, "new_groups": new_groups, "unknown": unknown, "levels": levels,
+         "payload": json.dumps({"roster": roster, "rows": payload, "errors": list(errors)[:200], "crossed": list(crossed)[:500],
+                                "unenrolled": unenrolled}, ensure_ascii=False), "active": "admin"},
+    )
+
+
+def _apply_import(db, sid, parsed, roster):
+    levels = _session_levels(db, db.get(AssessSession, sid))
+    added, skipped, filled = _insert_students(db, sid, parsed, levels)
+    msg = t("msg.imported").format(added=added, skipped=skipped)
+    if roster:
+        msg += "; " + _roster_msg(_place_roster(db, sid, parsed))
+    if filled:
+        msg += "; " + t("msg.info_filled").format(n=filled)
+    left = sum(1 for p in parsed if p.get("_clash"))
+    if left:
+        msg += "; " + t("msg.clash_left").format(n=left)
+    unknown = sum(1 for p in parsed if p.get("level") == "?" and p.get("_new"))
+    if unknown:
+        msg += "; " + t("msg.unknown_level").format(n=unknown)
+    return msg
+
+
 @router.post("/sessions/{sid}/students/upload")
-async def upload_students(sid: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def upload_students(sid: int, request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    """Reads the sheet and shows what importing it would do. Nothing is saved until the preview is confirmed."""
     import csv
 
     data = await file.read()
     name = (file.filename or "").lower()
-    rows = []
+    rows, struck = [], []
     try:
         if name.endswith(".xlsx"):
             import openpyxl
 
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
             ws = wb.active
-            for r in ws.iter_rows(values_only=True):
-                rows.append(["" if c is None else str(c).strip() for c in r])
+            for r in ws.iter_rows():
+                rows.append(["" if c.value is None else str(c.value).strip() for c in r])
+                # which cells of the row are crossed out (strikethrough): a crossed-out child is not taken in
+                struck.append({i for i, c in enumerate(r) if c.value is not None and getattr(getattr(c, "font", None), "strike", False)})
         else:
             text = None
             for enc in ("utf-8-sig", "gb18030"):
@@ -388,48 +745,93 @@ async def upload_students(sid: int, file: UploadFile = File(...), db: Session = 
     except Exception as e:  # noqa: BLE001
         return _redirect(f"/admin/sessions/{sid}", f"{t('msg.import_failed')}: {e}")
 
-    if not rows:
+    if not rows or db.get(AssessSession, sid) is None:
         return _redirect(f"/admin/sessions/{sid}", t("msg.import_failed"))
 
     header = [str(h).strip() for h in rows[0]]
     unenrolled = 0
     levels = _session_levels(db, db.get(AssessSession, sid))
-    if _is_order_export(header):
+    roster = _is_roster(header)
+    crossed = []
+    if roster:
+        parsed, errors = _parse_roster_rows(rows, levels, struck)
+        crossed = [p.get("name", "") for p in parsed if p.get("_struck")]
+        parsed = [p for p in parsed if "_skip" not in p]
+    elif _is_order_export(header):
         parsed, errors = _parse_order_rows(rows, levels)
     elif "userName" in header or "学员id" in header:
         parsed, errors, unenrolled = _parse_ta_rows(rows, levels)
     else:
         parsed, errors = _parse_rows(rows, levels)
-
-    added, skipped, filled = _insert_students(db, sid, parsed)
-    unknown = sum(1 for p in parsed if p.get("level") == "?")
-    msg = t("msg.imported").format(added=added, skipped=skipped)
-    if filled:
-        msg += "; " + t("msg.emails_filled").format(n=filled)
-    if unenrolled:
-        msg += "; " + t("msg.unenrolled").format(n=unenrolled)
-    if unknown:
-        msg += "; " + t("msg.unknown_level").format(n=unknown)
-    if errors:
-        msg += f"; {len(errors)} {t('msg.rows_problem')}: " + " | ".join(errors[:3])
-    return _redirect(f"/admin/sessions/{sid}", msg)
+    return _import_preview(request, db, sid, parsed, errors, roster, crossed, unenrolled)
 
 
 @router.post("/sessions/{sid}/students/paste")
-def paste_students(sid: int, text: str = Form(...), db: Session = Depends(get_db)):
+def paste_students(sid: int, request: Request, text: str = Form(...), db: Session = Depends(get_db)):
     rows = []
     for line in text.splitlines():
         if line.strip():
             sep = "\t" if "\t" in line else ","
             rows.append([c.strip() for c in line.split(sep)])
-    parsed, errors = _parse_rows(rows, _session_levels(db, db.get(AssessSession, sid)))
-    added, skipped, filled = _insert_students(db, sid, parsed)
-    msg = t("msg.imported").format(added=added, skipped=skipped)
-    if filled:
-        msg += "; " + t("msg.emails_filled").format(n=filled)
-    if errors:
-        msg += f"; {len(errors)} {t('msg.rows_problem')}: " + " | ".join(errors[:3])
-    return _redirect(f"/admin/sessions/{sid}", msg)
+    if db.get(AssessSession, sid) is None:
+        return _redirect("/admin/sessions", t("msg.session_not_found"))
+    levels = _session_levels(db, db.get(AssessSession, sid))
+    roster = bool(rows) and _is_roster(rows[0])  # the registration sheet copied from Excel: merged cells paste as blanks
+    parsed, errors = _parse_roster_rows(rows, levels) if roster else _parse_rows(rows, levels)
+    return _import_preview(request, db, sid, parsed, errors, roster)
+
+
+@router.post("/sessions/{sid}/students/import")
+def import_students(sid: int, payload: str = Form(...), db: Session = Depends(get_db)):
+    """The confirmed preview: the rows it listed are imported now (checked again against the session as it is now)."""
+    if db.get(AssessSession, sid) is None:
+        return _redirect("/admin/sessions", t("msg.session_not_found"))
+    data, parsed = _read_import_payload(payload)
+    if data is None:
+        return _redirect(f"/admin/sessions/{sid}", t("msg.import_failed"))
+    if not parsed:
+        return _redirect(f"/admin/sessions/{sid}", t("msg.import_nothing"))
+    return _redirect(f"/admin/sessions/{sid}", _apply_import(db, sid, parsed, bool(data.get("roster"))))
+
+
+def _read_import_payload(payload):
+    """The preview's rows as they come back from the page: (the whole payload, cleaned rows), or (None, []) when unreadable."""
+    try:
+        data = json.loads(payload)
+        raw = data["rows"]
+        assert isinstance(data, dict) and isinstance(raw, list)
+    except (ValueError, KeyError, TypeError, AssertionError):
+        return None, []
+    limits = {"name": 120, "level": 8, "external_id": 64, "grade": 64, "course": 255, "parent_email": 255, "_room": 60, "_teacher": 80,
+              "_sib": 4}
+    parsed = []
+    for r in raw[:2000]:
+        if not isinstance(r, dict):
+            continue
+        p = {k: " ".join(str(r.get(k) or "").split())[:n] for k, n in limits.items() if k in r}
+        if not p.get("name"):
+            continue
+        p["parent_email"] = _join_emails([p.get("parent_email", "")])
+        p.setdefault("level", "?")
+        if p.get("_sib") not in ("add", "same"):
+            p.pop("_sib", None)
+        parsed.append(p)
+    return data, parsed
+
+
+@router.post("/sessions/{sid}/students/preview")
+def preview_students_again(sid: int, request: Request, payload: str = Form(...), db: Session = Depends(get_db)):
+    """The preview once more, after the admin said what to do with a student id that belongs to another name.
+    Nothing is saved here."""
+    if db.get(AssessSession, sid) is None:
+        return _redirect("/admin/sessions", t("msg.session_not_found"))
+    data, parsed = _read_import_payload(payload)
+    if data is None:
+        return _redirect(f"/admin/sessions/{sid}", t("msg.import_failed"))
+    strs = lambda v: [str(x)[:300] for x in v] if isinstance(v, list) else []  # noqa: E731
+    un = data.get("unenrolled")
+    return _import_preview(request, db, sid, parsed, strs(data.get("errors")), bool(data.get("roster")),
+                           strs(data.get("crossed")), un if isinstance(un, int) else 0)
 
 
 @router.post("/sessions/{sid}/students/add")
@@ -451,9 +853,45 @@ def add_student(
     added, skipped, _filled = _insert_students(
         db, sid,
         [{"name": name.strip(), "level": level, "external_id": external_id.strip(),
-          "parent_email": ", ".join(good)}],
+          "parent_email": ", ".join(good), "_sib": "add"}],
     )
     return _redirect(f"/admin/sessions/{sid}", t("msg.student_added") if added else t("msg.duplicate_skipped"))
+
+
+def _students_with_data(db, ids):
+    """Which of these children have anything recorded (scores, observations, distractions, comment, review, PDFs)."""
+    out = set()
+    if ids:
+        for m in (ItemRecord, StageObs, Event, Summary, Review, ReportPdf, AudioNote):
+            out.update(x for (x,) in db.query(m.student_id).filter(m.student_id.in_(ids)).distinct())
+    return out
+
+
+@router.post("/sessions/{sid}/students/delete-many")
+def delete_students(sid: int, ids: str = Form(""), db: Session = Depends(get_db)):
+    """Removes the ticked children of this session (the page sends every id for "remove all"), with their records."""
+    want = {int(x) for x in ids.split(",") if x.strip().isdigit()}
+    rows = db.query(Student).filter(Student.session_id == sid, Student.id.in_(want)).all() if want else []
+    if not rows:
+        return _redirect(f"/admin/sessions/{sid}", t("msg.students_none_picked"))
+    had = len(_students_with_data(db, [st.id for st in rows]))
+    db.query(EmailLog).filter(EmailLog.student_id.in_([st.id for st in rows])).delete(synchronize_session=False)
+    for st in rows:
+        db.delete(st)  # one by one, so each child's records go with them
+    db.commit()
+    return _redirect(f"/admin/sessions/{sid}", t("msg.students_removed").format(n=len(rows), d=had))
+
+
+@router.post("/students/{stid}/absent")
+def set_absent(stid: int, absent: int = Form(0), db: Session = Depends(get_db)):
+    """Marks a child "did not attend" (or back): teachers then do not see or score them. Nothing recorded is removed."""
+    st = db.get(Student, stid)
+    if not st:
+        return _redirect("/admin/sessions")
+    st.absent = bool(absent)
+    db.commit()
+    msg = t("msg.absent_on" if st.absent else "msg.absent_off").format(name=st.name)
+    return RedirectResponse(f"/admin/sessions/{st.session_id}?msg={quote(msg)}#students", status_code=303)
 
 
 @router.post("/students/{stid}/delete")
@@ -1775,6 +2213,7 @@ def teachers_page(request: Request, msg: str = "", db: Session = Depends(get_db)
         request,
         "admin_teachers.html",
         {"teachers": teachers, "msg": msg, "active": "admin", "me": me, "i_am_owner": perm.is_owner(me),
+         "leave_code": leave.get_code(db),
          "manageable": {te.id for te in teachers if perm.can_manage(me, te)},
          "switchable": {te.id for te in teachers if perm.can_switch_into(me, te)}},
     )
@@ -1798,6 +2237,14 @@ def _teacher_name_taken(db, name, except_id=None):
     if except_id:
         q = q.filter(Teacher.id != except_id)
     return q.first() is not None
+
+
+@router.post("/leave-code")
+def save_leave_code(code: str = Form(""), db: Session = Depends(get_db)):
+    """The code a teacher needs to leave a child whose scores or comments are not complete."""
+    leave.set_code(db, code)
+    db.commit()
+    return _redirect("/admin/teachers", t("leave.code_saved") if leave.get_code(db) else t("leave.code_cleared"))
 
 
 @router.post("/teachers/add")
@@ -1954,7 +2401,9 @@ def email_page(sid: int, request: Request, db: Session = Depends(get_db)):
                 last_fail.pop(lg.student_id, None)  # a later success clears an earlier failure
             elif lg.status == "failed":
                 last_fail[lg.student_id] = lg
-    mail = mailer.status(db)
+    boxes = mailer.accounts(db, only_connected=True) if mailer.is_configured() else []
+    me = request.state.teacher
+    mine = next((a["id"] for a in boxes if me and a["owner_id"] == me.id), None)
     db.commit()
     return templates.TemplateResponse(
         request,
@@ -1967,8 +2416,10 @@ def email_page(sid: int, request: Request, db: Session = Depends(get_db)):
             "last_sent": last_sent,
             "last_fail": last_fail,
             "emails": {st.id: mailer.split_emails(st.parent_email)[0] for st in students},
-            "configured": mail["connected"],
-            "from_addr": mail["from_addr"],
+            "long_term": {st.id: _takes_classes(st.course) is True for st in students},
+            "configured": bool(boxes),
+            "boxes": boxes,
+            "my_box": mine,
             "default_bcc": mailer.default_bcc(),
             "active": "admin",
         },
@@ -1981,8 +2432,9 @@ def email_send_one(sid: int, request: Request, payload: dict = Body(...), db: Se
     so a long list never hits a request timeout). test_to: send the same email
     only to that address (no parent, no BCC) to check it first."""
     me = request.state.teacher
-    if not mailer.status(db)["connected"]:
-        db.commit()
+    box = mailer.account(db, payload.get("from_id")) if str(payload.get("from_id") or "").isdigit() else None
+    db.commit()
+    if box is None or not box["connected"]:
         return JSONResponse(status_code=400, content={"ok": False, "error": t("email.err_config")})
     st = db.get(Student, int(payload.get("student_id") or 0))
     if not st or st.session_id != sid:
@@ -2003,6 +2455,15 @@ def email_send_one(sid: int, request: Request, payload: dict = Body(...), db: Se
         to, bad = mailer.split_emails(st.parent_email)
         bcc, bad_bcc = mailer.split_emails(str(payload.get("bcc") or ""))
         bad += bad_bcc
+        # a child with no long-term class: the follow-up teacher gets a hidden copy too
+        if _takes_classes(st.course) is not True:
+            fu, bad_fu = mailer.split_emails(st.followup_email or "")
+            bad += bad_fu
+            seen = {x.lower() for x in bcc} | {x.lower() for x in to}
+            for x in fu:
+                if x.lower() not in seen:
+                    bcc.append(x)
+                    seen.add(x.lower())
     if bad:
         return JSONResponse(status_code=400, content={"ok": False, "error": t("msg.email_bad").format(bad=", ".join(bad))})
     if not to:
@@ -2039,7 +2500,7 @@ def email_send_one(sid: int, request: Request, payload: dict = Body(...), db: Se
         teacher_id=me.id if me else None,
     )
     try:
-        mailer.send(db, to, bcc, subject, body, attachments)
+        mailer.send(db, box["id"], to, bcc, subject, body, attachments)
     except mailer.NeedsReconnect as e:
         log.status = "failed"
         log.error = f"{t('mailbox.reconnect_needed')} ({e})"[:1000]
@@ -2056,67 +2517,46 @@ def email_send_one(sid: int, request: Request, payload: dict = Body(...), db: Se
     db.commit()
     return {
         "ok": True,
+        "from": box["addr"],
         "to": log.to_addr,
+        "bcc": log.bcc,
         "attachments": log.attachments,
         "test": bool(test_to),
         "time": log.created_at.strftime("%m-%d %H:%M"),
     }
 
 
-# ---------- sender mailbox (admin only: the whole /admin prefix is admin-only) ----------
+def _takes_classes(course):
+    from .report import takes_classes
+
+    return takes_classes(course)
+
+
+@router.post("/sessions/{sid}/email/followup")
+def email_followup(sid: int, payload: dict = Body(...), db: Session = Depends(get_db)):
+    """Save the follow-up teacher's email for one child or several ({"student_ids": [...], "email": "..."}).
+    Only children who are not in a long-term class take one; with only_empty, children who have one keep it."""
+    good, bad = mailer.split_emails(str(payload.get("email") or ""))
+    if bad:
+        return JSONResponse(status_code=400, content={"ok": False, "error": t("msg.email_bad").format(bad=", ".join(bad))})
+    value = ", ".join(good)[:255]
+    ids = [int(x) for x in (payload.get("student_ids") or []) if str(x).isdigit()]
+    only_empty = bool(payload.get("only_empty"))
+    done = []
+    for st in db.query(Student).filter(Student.session_id == sid, Student.id.in_(ids)).all() if ids else []:
+        if _takes_classes(st.course) is True or (only_empty and (st.followup_email or "").strip()):
+            continue
+        st.followup_email = value
+        done.append(st.id)
+    db.commit()
+    return {"ok": True, "email": value, "ids": done}
+
+
+# ---------- sender mailboxes live at /mailbox (app/routers/mailbox.py); old links land there ----------
 
 @router.get("/mailbox")
-def mailbox_page(request: Request, msg: str = "", db: Session = Depends(get_db)):
-    st = mailer.status(db)
-    db.commit()
-    return templates.TemplateResponse(
-        request, "admin_mailbox.html", {"m": st, "msg": msg, "active": "admin"}
-    )
-
-
-@router.post("/mailbox/start")
-def mailbox_start(payload: dict = Body(...), db: Session = Depends(get_db)):
-    sender = str(payload.get("sender") or "").strip()
-    if sender:
-        good, bad = mailer.split_emails(sender)
-        if bad or len(good) != 1:
-            return JSONResponse(status_code=400, content={"ok": False, "error": t("msg.email_bad").format(bad=sender)})
-        sender = good[0]
-    try:
-        info = mailer.start_sign_in(db, sender)
-    except mailer.MailError as e:
-        return JSONResponse(status_code=502, content={"ok": False, "error": str(e)})
-    return {"ok": True, **info}
-
-
-@router.post("/mailbox/poll")
-def mailbox_poll(request: Request, db: Session = Depends(get_db)):
-    me = request.state.teacher
-    try:
-        state, err = mailer.poll_sign_in(db, me.id if me else None)
-    except mailer.MailError as e:
-        return {"ok": False, "state": "error", "error": str(e)}
-    return {"ok": state == "ok", "state": state, "error": err}
-
-
-@router.post("/mailbox/disconnect")
-def mailbox_disconnect(db: Session = Depends(get_db)):
-    mailer.disconnect(db)
-    return _redirect("/admin/mailbox", t("mailbox.disconnected"))
-
-
-@router.post("/mailbox/test")
-def mailbox_test(to: str = Form(...), db: Session = Depends(get_db)):
-    good, bad = mailer.split_emails(to)
-    if bad or not good:
-        return _redirect("/admin/mailbox", t("msg.email_bad").format(bad=to))
-    try:
-        mailer.send(db, good, [], t("mailbox.test_subject"), t("mailbox.test_body"), [])
-    except mailer.NeedsReconnect:
-        return _redirect("/admin/mailbox", t("mailbox.reconnect_needed"))
-    except mailer.MailError as e:
-        return _redirect("/admin/mailbox", f"{t('mailbox.test_failed')}: {e}")
-    return _redirect("/admin/mailbox", t("mailbox.test_sent").format(to=", ".join(good)))
+def mailbox_moved():
+    return RedirectResponse("/mailbox", status_code=303)
 
 
 # ---------- question bank: team-activity stems ----------
